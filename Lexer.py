@@ -1,5 +1,5 @@
 """
-Tiny Compiler - Phase 1: Lexical Analyzer (Scanner)
+Tiny Compiler - Phase 1: Lexical Analyzer (Scanner)  +  Phase 2: Syntax Tree (Parser)
 Fundamentals of Programming Languages (CS314) - Future University in Egypt
 
 Usage:
@@ -15,10 +15,24 @@ Token classes (from the project sheet):
                      because the source must contain both int and float
     Identifiers    : letter followed by letters, digits or _
     Comments       : %% ... (to end of line)   and   { ... }
+
+Grammar used by the parser (Tiny language):
+    program     -> stmt-seq
+    stmt-seq    -> statement { ; statement }
+    statement   -> if-stmt | repeat-stmt | assign-stmt | read-stmt | write-stmt
+    if-stmt     -> if exp then stmt-seq [ else stmt-seq ] end
+    repeat-stmt -> repeat stmt-seq until exp
+    assign-stmt -> identifier ( := | = ) exp
+    read-stmt   -> read identifier
+    write-stmt  -> write exp
+    exp         -> simple-exp [ ( < | = ) simple-exp ]
+    simple-exp  -> term { ( + | - ) term }
+    term        -> factor { ( * | / ) factor }
+    factor      -> ( exp ) | number | identifier
 """
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # --------------------------------------------------------------------------- #
 # Token definitions
@@ -243,6 +257,252 @@ class Lexer:
 
 
 # --------------------------------------------------------------------------- #
+# Phase 2: syntax tree + recursive-descent parser
+# --------------------------------------------------------------------------- #
+@dataclass
+class Node:
+    """A syntax-tree node: operator / keyword / operand text plus its children."""
+    label: str
+    children: list["Node"] = field(default_factory=list)
+
+
+class ParseError(Exception):
+    def __init__(self, message: str, line: int, col: int):
+        super().__init__(message)
+        self.message = message
+        self.line = line
+        self.col = col
+
+
+class Parser:
+    """
+    Builds the syntax tree from the token list produced by the Lexer.
+
+    Tree shape:
+      assignment   -> ':=' (or '=') node with children  [identifier, expression]
+      operators    -> operator node with children       [left, right]
+      if           -> 'if'     with children            [condition, then-part (, else-part)]
+      repeat       -> 'repeat' with children            [body, until-condition]
+      read / write -> 'read' / 'write' with one child
+      several statements in a row are joined under a ';' node
+      parentheses only control grouping, so they do not appear in the tree
+    """
+
+    BLOCK_END = {"END", "ELSE", "UNTIL"}
+
+    def __init__(self, tokens: list[Token], eof_pos: tuple[int, int]):
+        self.tokens = tokens
+        self.i = 0
+        self.eof_line, self.eof_col = eof_pos
+
+    # -- helpers ----------------------------------------------------------- #
+    def _peek(self) -> Token | None:
+        return self.tokens[self.i] if self.i < len(self.tokens) else None
+
+    def _next(self) -> Token:
+        tok = self.tokens[self.i]
+        self.i += 1
+        return tok
+
+    def _match(self, *types: str) -> Token | None:
+        tok = self._peek()
+        if tok is not None and tok.type in types:
+            return self._next()
+        return None
+
+    def _fail(self, message: str, tok: Token | None = None):
+        if tok is None:
+            tok = self._peek()
+        if tok is None:
+            raise ParseError(message, self.eof_line, self.eof_col)
+        raise ParseError(message, tok.line, tok.col)
+
+    @staticmethod
+    def _found(tok: Token | None) -> str:
+        return "end of input" if tok is None else repr(tok.lexeme)
+
+    def _expect(self, type_: str, what: str) -> Token:
+        tok = self._match(type_)
+        if tok is None:
+            self._fail(f"Expected {what} but found {self._found(self._peek())}")
+        return tok
+
+    # -- grammar ----------------------------------------------------------- #
+    def parse(self) -> Node:
+        if not self.tokens:
+            self._fail("Nothing to parse: the program has no tokens")
+        root = self._stmt_sequence()
+        tok = self._peek()
+        if tok is not None:
+            self._fail(f"Unexpected {tok.lexeme!r} (missing ';' between statements?)")
+        return root
+
+    def _stmt_sequence(self) -> Node:
+        stmts = [self._statement()]
+        while self._match("SEMICOLON"):
+            tok = self._peek()
+            if tok is None or tok.type in self.BLOCK_END:
+                break  # tolerate a trailing ';'
+            stmts.append(self._statement())
+        return stmts[0] if len(stmts) == 1 else Node(";", stmts)
+
+    def _statement(self) -> Node:
+        tok = self._peek()
+        if tok is None:
+            self._fail("Statement expected but found end of input")
+
+        if tok.type == "IF":
+            self._next()
+            cond = self._exp()
+            self._expect("THEN", "'then'")
+            kids = [cond, self._stmt_sequence()]
+            if self._match("ELSE"):
+                kids.append(self._stmt_sequence())
+            self._expect("END", "'end' to close the 'if'")
+            return Node("if", kids)
+
+        if tok.type == "REPEAT":
+            self._next()
+            body = self._stmt_sequence()
+            self._expect("UNTIL", "'until' to close the 'repeat'")
+            return Node("repeat", [body, self._exp()])
+
+        if tok.type == "READ":
+            self._next()
+            ident = self._expect("IDENTIFIER", "an identifier after 'read'")
+            return Node("read", [Node(ident.lexeme)])
+
+        if tok.type == "WRITE":
+            self._next()
+            return Node("write", [self._exp()])
+
+        if tok.type == "IDENTIFIER":
+            ident = self._next()
+            op = self._match("ASSIGN", "EQUAL")
+            if op is None:
+                self._fail(f"Expected ':=' or '=' after {ident.lexeme!r} but found {self._found(self._peek())}")
+            return Node(op.lexeme, [Node(ident.lexeme), self._exp()])
+
+        self._fail(f"Unexpected {tok.lexeme!r}: a statement must start with "
+                   f"if, repeat, read, write or an identifier", tok)
+
+    def _exp(self) -> Node:
+        left = self._simple_exp()
+        op = self._match("LESSTHAN", "EQUAL")
+        if op is not None:
+            left = Node(op.lexeme, [left, self._simple_exp()])
+        return left
+
+    def _simple_exp(self) -> Node:
+        left = self._term()
+        while True:
+            op = self._match("PLUS", "MINUS")
+            if op is None:
+                return left
+            left = Node(op.lexeme, [left, self._term()])
+
+    def _term(self) -> Node:
+        left = self._factor()
+        while True:
+            op = self._match("MULT", "DIV")
+            if op is None:
+                return left
+            left = Node(op.lexeme, [left, self._factor()])
+
+    def _factor(self) -> Node:
+        tok = self._match("INT_NUM", "FLOAT_NUM", "IDENTIFIER")
+        if tok is not None:
+            return Node(tok.lexeme)
+        if self._match("LPAREN"):
+            inner = self._exp()
+            self._expect("RPAREN", "')'")
+            return inner
+        self._fail(f"Expected a number, an identifier or '(' but found {self._found(self._peek())}")
+
+
+# --------------------------------------------------------------------------- #
+# Drawing the syntax tree as text  (uses / and \ as branches)
+# --------------------------------------------------------------------------- #
+def _layout(node: Node) -> tuple[list[str], int]:
+    """Return (rows, root_col): the picture of this subtree and the column of its root."""
+    label = node.label
+    if not node.children:
+        return [label], len(label) // 2
+
+    blocks = [_layout(c) for c in node.children]
+    height = max(len(rows) for rows, _ in blocks)
+
+    # place the children side by side, pushing each one as far left as it can go
+    # without touching what is already there on the same row (so subtrees tuck
+    # under each other instead of sitting in separate columns)
+    rows_out = [""] * height
+    roots: list[int] = []
+    for idx, (rows, root) in enumerate(blocks):
+        offset = 0
+        if idx > 0:
+            need = 0
+            for r, row in enumerate(rows):
+                if not row.strip() or not rows_out[r].strip():
+                    continue
+                right_start = len(row) - len(row.lstrip())
+                left_end = len(rows_out[r].rstrip())
+                # one blank column between labels, two when a branch character is involved
+                gap = 2 if (rows_out[r].rstrip()[-1] in "/\\|" or row.lstrip()[0] in "/\\|") else 1
+                need = max(need, left_end + gap - right_start)
+            offset = need
+            # roots at least 2 columns apart
+            offset = max(offset, roots[-1] + 2 - root)
+            # with two children keep the root-to-root distance even so the parent sits dead centre
+            if len(blocks) == 2 and (offset + root - roots[0]) % 2:
+                offset += 1
+        for r in range(height):
+            base = rows_out[r]
+            add = rows[r] if r < len(rows) else ""
+            chars = list(base.ljust(max(len(base), offset + len(add))))
+            for j, ch in enumerate(add):
+                if ch != " ":
+                    chars[offset + j] = ch
+            rows_out[r] = "".join(chars)
+        roots.append(offset + root)
+
+    # position the parent label above the children
+    center = (roots[0] + roots[-1]) // 2
+    start = center - len(label) // 2
+    shift = max(0, -start)
+    center += shift
+    start += shift
+    roots = [r + shift for r in roots]
+    rows_out = [" " * shift + r for r in rows_out]
+
+    width = max(max(len(r) for r in rows_out), start + len(label))
+
+    # connector rows: diagonals down to every child, '|' for straight ones
+    h = max(1, max(abs(r - center) for r in roots))
+    connectors = []
+    for k in range(1, h + 1):
+        row = [" "] * width
+        for r in roots:
+            d = r - center
+            if d == 0:
+                row[r] = "|"
+            elif d < 0:
+                row[center - k if k <= -d else r] = "/" if k <= -d else "|"
+            else:
+                row[center + k if k <= d else r] = "\\" if k <= d else "|"
+        connectors.append("".join(row))
+
+    label_row = " " * start + label
+    out = [label_row] + connectors + rows_out
+    out = [line.ljust(width) for line in out]
+    return out, center
+
+
+def draw_tree(root: Node) -> str:
+    rows, _ = _layout(root)
+    return "\n".join(r.rstrip() for r in rows)
+
+
+# --------------------------------------------------------------------------- #
 # Output
 # --------------------------------------------------------------------------- #
 def identifier_ids(tokens: list[Token]) -> dict[str, str]:
@@ -303,6 +563,14 @@ def print_fa():
     print("  (an accepted word in q1 that is in the reserved-word list becomes that keyword)")
 
 
+def print_syntax_tree(root: Node):
+    print()
+    print("=" * 56)
+    print(" PHASE 2: SYNTAX TREE")
+    print("=" * 56)
+    print(draw_tree(root))
+
+
 def main(argv: list[str]) -> int:
     show_comments = "--show-comments" in argv
     argv = [a for a in argv if a != "--show-comments"]
@@ -336,9 +604,24 @@ def main(argv: list[str]) -> int:
         print(f"\n{len(lexer.errors)} lexical error(s):")
         for e in lexer.errors:
             print(f"  Line {e.line}, col {e.col}: {e.message}")
+        print("\nSyntax tree skipped because of the lexical errors above.")
         return 1
 
     print("\nLexical analysis completed with no errors.")
+
+    # ---- Phase 2: parse the tokens and draw the syntax tree ---------------- #
+    parser = Parser(tokens, (lexer.line, lexer.col))
+    try:
+        root = parser.parse()
+    except ParseError as e:
+        print()
+        print("=" * 56)
+        print(" PHASE 2: SYNTAX TREE")
+        print("=" * 56)
+        print(f"Syntax error at line {e.line}, col {e.col}: {e.message}")
+        return 1
+
+    print_syntax_tree(root)
     return 0
 
 

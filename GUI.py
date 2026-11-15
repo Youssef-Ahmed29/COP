@@ -1,27 +1,27 @@
 """
-Tiny Compiler - Phase 1: Lexical Analyzer  (PyQt5 GUI)
+Tiny Compiler - Phase 1: Lexical Analyzer + Phase 2: Syntax Tree  (PyQt5 GUI)
 Fundamentals of Programming Languages (CS314) - Future University in Egypt
 
 Run:      python lexer_gui.py
 Needs:    PyQt5   (pip install PyQt5)   and   lexer.py in the same folder
 
 Left  : source code input, quick examples, token reference
-Right : Tokens, Token Stream, Symbol Table, Comments, Errors and FA tabs
+Right : Tokens, Token Stream, Symbol Table, Comments, Errors and Syntax Tree tabs
         - click a row to highlight that text in the source
-        - lexical errors are underlined in red in the source
+        - lexical and syntax errors are underlined in red in the source
+        - the Syntax Tree tab shows a drawn diagram and the text version
 """
 
 from __future__ import annotations
 
 import contextlib
 import io
-import math
 import sys
 
 from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
-    QColor, QFont, QKeySequence, QPainter, QPainterPath, QPalette, QPen,
-    QPolygonF, QTextCharFormat, QTextCursor
+    QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPalette, QPen,
+    QTextCharFormat, QTextCursor
 )
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QFileDialog, QFrame, QGridLayout,
@@ -31,8 +31,8 @@ from PyQt5.QtWidgets import (
 )
 
 from Lexer import (
-    FA_START, FA_STATES, FA_TRANSITIONS, SINGLE_CHAR_TOKENS, Lexer, display_type,
-    identifier_ids, print_fa, print_stream, print_symbol_table, print_tokens
+    SINGLE_CHAR_TOKENS, Lexer, Node, ParseError, Parser, display_type, draw_tree,
+    identifier_ids, print_stream, print_symbol_table, print_syntax_tree, print_tokens
 )
 
 # ─────────────────────────────────────────────────────────────
@@ -268,177 +268,144 @@ def titled(title: str, widget: QWidget) -> QWidget:
 
 
 # ─────────────────────────────────────────────────────────────
-# Finite automaton diagram
+# Syntax tree diagram
 # ─────────────────────────────────────────────────────────────
 
-class FADiagram(QWidget):
-    """Draws the scanner's DFA (Lexer.FA_STATES / FA_TRANSITIONS) with QPainter."""
+KEYWORD_LABELS = set(RESERVED_ORDER)
 
-    W, H, R = 960, 800, 27  # logical canvas size and state radius
-    TOP = 40                # extra room above q1 for its self-loop label
 
-    POS = {
-        "q0": (95, 370),
-        "q1": (380, 85),
-        "q2": (380, 205),
-        "q3": (620, 205),
-        "q4": (860, 205),
-        "q5": (380, 325),
-        "q6": (620, 325),
-        "q7": (380, 440),
-        "q8": (380, 550),
-        "q9": (620, 550),
-        "q10": (380, 665),
-        "q11": (620, 665),
-    }
-    # which side a self-loop is drawn on: +1 above the state, -1 below it
-    LOOP_SIDE = {"q1": 1, "q2": 1, "q4": 1, "q9": 1, "q10": -1}
-    # where the accepted token class is written next to an accepting state
-    TOKEN_NOTE = {
-        "q1": ("right", "IDENTIFIER → id1, id2, … / keyword"),
-        "q2": ("below", "INT_NUM"),
-        "q4": ("below", "FLOAT_NUM"),
-        "q6": ("right", "ASSIGN"),
-        "q7": ("right", "PLUS MINUS MULT DIV EQUAL …"),
-        "q9": ("right", "COMMENT (skipped)"),
-        "q11": ("right", "COMMENT (skipped)"),
-    }
+def node_color(label: str) -> str:
+    if label in KEYWORD_LABELS:
+        return COLOR_RESERVED
+    if label[:1].isdigit():
+        return COLOR_NUMBER
+    if label[:1].isalpha() or label[:1] == "_":
+        return COLOR_IDENT
+    return COLOR_OTHER  # operators, ':=' and the ';' sequence node
+
+
+def error_span(tokens, err: ParseError) -> tuple[int, int, int]:
+    """(line, col, length) of the token a syntax error points at."""
+    for t in tokens:
+        if t.line == err.line and t.col == err.col:
+            return (err.line, err.col, len(t.lexeme))
+    return (err.line, err.col, 1)
+
+
+class TreeDiagram(QWidget):
+    """Draws the syntax tree (the Node tree built by Lexer.Parser) with QPainter."""
+
+    NODE_H, V_GAP, H_GAP, PAD = 34, 46, 16, 28
 
     BG = QColor("#12121f")
     EDGE = QColor("#8888ff")
-    TEXT = QColor("#e0e0f0")
-    ACCEPT = QColor("#00ff88")
-    NOTE = QColor("#ffcc66")
+    FILL = QColor("#1a1a2e")
+    HINT = QColor("#888899")
 
     def __init__(self):
         super().__init__()
-        self.setMinimumSize(640, 520)
+        self.root: Node | None = None
+        self.message = "Analyze some source code to see its syntax tree."
+        self._w: dict[int, int] = {}      # id(node) -> width of its box
+        self._sub: dict[int, int] = {}    # id(node) -> width of its whole subtree
+        self._pos: dict[int, tuple[float, float]] = {}  # id(node) -> centre (x, y)
+        self._nodes: list[Node] = []
+        self._max_depth = 0
+        self._size = (300, 200)
+        self.setMinimumSize(300, 200)
 
-    # ── drawing helpers ──────────────────────────────────────
-    def _label(self, p, x, y, text, color=None, size=17):
+    @staticmethod
+    def _font() -> QFont:
         font = QFont("Courier New")
-        font.setPixelSize(size)
+        font.setPixelSize(16)
         font.setBold(True)
-        p.setFont(font)
-        rect = QRectF(p.fontMetrics().boundingRect(text))
-        rect.moveCenter(QPointF(x, y))
-        rect.adjust(-4, -1, 4, 1)
-        p.save()
-        p.setPen(Qt.NoPen)
-        p.setBrush(self.BG)
-        p.drawRect(rect)
-        p.restore()
-        p.setPen(color or self.TEXT)
-        p.drawText(rect, Qt.AlignCenter, text)
+        return font
 
-    def _arrow_head(self, p, tip, ux, uy):
-        size = 11
-        nx, ny = -uy, ux
-        poly = QPolygonF([
-            tip,
-            QPointF(tip.x() - ux * size + nx * size * 0.45, tip.y() - uy * size + ny * size * 0.45),
-            QPointF(tip.x() - ux * size - nx * size * 0.45, tip.y() - uy * size - ny * size * 0.45),
-        ])
-        p.setBrush(self.EDGE)
-        p.drawPolygon(poly)
+    # ── layout ───────────────────────────────────────────────
+    def set_tree(self, root: Node | None, message: str = ""):
+        self.root = root
+        if message:
+            self.message = message
+        self._w.clear()
+        self._sub.clear()
+        self._pos.clear()
+        self._nodes = []
+        self._max_depth = 0
+        if root is None:
+            self._size = (300, 200)
+        else:
+            self._metrics = QFontMetrics(self._font())
+            self._measure(root)
+            self._place(root, 0, 0)
+            width = int(self._sub[id(root)] + 2 * self.PAD)
+            height = int(2 * self.PAD + (self._max_depth + 1) * self.NODE_H
+                         + self._max_depth * self.V_GAP)
+            self._size = (width, height)
+        self.setMinimumSize(*self._size)
+        self.update()
 
-    def _edge(self, p, a, b, label):
-        (x1, y1), (x2, y2) = self.POS[a], self.POS[b]
-        d = math.hypot(x2 - x1, y2 - y1)
-        ux, uy = (x2 - x1) / d, (y2 - y1) / d
-        start = QPointF(x1 + ux * self.R, y1 + uy * self.R)
-        end = QPointF(x2 - ux * self.R, y2 - uy * self.R)
-        p.setPen(QPen(self.EDGE, 2))
-        p.drawLine(start, end)
-        self._arrow_head(p, end, ux, uy)
-        t = 0.55 if a == "q0" else 0.5
-        self._label(p, start.x() + (end.x() - start.x()) * t,
-                    start.y() + (end.y() - start.y()) * t, label)
+    def _measure(self, node: Node) -> int:
+        box = max(40, self._metrics.width(node.label) + 24)
+        self._w[id(node)] = box
+        total = sum(self._measure(c) for c in node.children)
+        total += self.H_GAP * max(0, len(node.children) - 1)
+        self._sub[id(node)] = max(box, total)
+        return self._sub[id(node)]
 
-    def _loop(self, p, state, label):
-        x, y = self.POS[state]
-        s = self.LOOP_SIDE.get(state, 1)
-        r = self.R
-        start = QPointF(x - 13, y - s * r * 0.9)
-        end = QPointF(x + 13, y - s * r * 0.9)
-        c1 = QPointF(x - 38, y - s * (r + 46))
-        c2 = QPointF(x + 38, y - s * (r + 46))
-        path = QPainterPath(start)
-        path.cubicTo(c1, c2, end)
-        p.setPen(QPen(self.EDGE, 2))
-        p.setBrush(Qt.NoBrush)
-        p.drawPath(path)
-        ux, uy = end.x() - c2.x(), end.y() - c2.y()
-        n = math.hypot(ux, uy)
-        self._arrow_head(p, end, ux / n, uy / n)
-        self._label(p, x, y - s * (r + 44), label)
+    def _place(self, node: Node, left: float, depth: int):
+        self._nodes.append(node)
+        self._max_depth = max(self._max_depth, depth)
+        sub = self._sub[id(node)]
+        if not node.children:
+            cx = left + sub / 2
+        else:
+            total = sum(self._sub[id(c)] for c in node.children)
+            total += self.H_GAP * (len(node.children) - 1)
+            x = left + (sub - total) / 2
+            centers = []
+            for c in node.children:
+                self._place(c, x, depth + 1)
+                centers.append(self._pos[id(c)][0])
+                x += self._sub[id(c)] + self.H_GAP
+            cx = (centers[0] + centers[-1]) / 2
+        cy = self.PAD + self.NODE_H / 2 + depth * (self.NODE_H + self.V_GAP)
+        self._pos[id(node)] = (cx, cy)
 
-    def _state(self, p, name):
-        x, y = self.POS[name]
-        accepting = FA_STATES[name][1] is not None
-        p.setPen(QPen(self.ACCEPT if accepting else self.EDGE, 2.5))
-        p.setBrush(QColor("#1a1a2e"))
-        p.drawEllipse(QPointF(x, y), self.R, self.R)
-        if accepting:
-            p.setBrush(Qt.NoBrush)
-            p.drawEllipse(QPointF(x, y), self.R - 5, self.R - 5)
-        font = QFont("Courier New")
-        font.setPixelSize(17)
-        font.setBold(True)
-        p.setFont(font)
-        p.setPen(self.TEXT)
-        p.drawText(QRectF(x - self.R, y - self.R, 2 * self.R, 2 * self.R), Qt.AlignCenter, name)
-
+    # ── drawing ──────────────────────────────────────────────
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.TextAntialiasing)
         p.fillRect(self.rect(), self.BG)
+        p.setFont(self._font())
 
-        scale = min(self.width() / self.W, self.height() / self.H)
-        p.translate((self.width() - self.W * scale) / 2, (self.height() - self.H * scale) / 2)
-        p.scale(scale, scale)
-        p.translate(0, self.TOP)
+        if self.root is None:
+            p.setPen(self.HINT)
+            p.drawText(self.rect().adjusted(20, 20, -20, -20),
+                       Qt.AlignCenter | Qt.TextWordWrap, self.message)
+            return
 
-        # transitions
-        for src, label, dst in FA_TRANSITIONS:
-            if src == dst:
-                self._loop(p, src, label)
-            else:
-                self._edge(p, src, dst, label)
+        # centre the tree horizontally when the pane is wider than the tree
+        p.translate(max(0, (self.width() - self._size[0]) / 2) + self.PAD, 0)
+        half = self.NODE_H / 2
 
-        # start arrow into q0
-        x, y = self.POS[FA_START]
         p.setPen(QPen(self.EDGE, 2))
-        p.drawLine(QPointF(20, y), QPointF(x - self.R, y))
-        self._arrow_head(p, QPointF(x - self.R, y), 1, 0)
-        self._label(p, 48, y - 16, "start", self.NOTE, 14)
+        for node in self._nodes:
+            px, py = self._pos[id(node)]
+            for c in node.children:
+                cx, cy = self._pos[id(c)]
+                p.drawLine(QPointF(px, py + half), QPointF(cx, cy - half))
 
-        # states and token notes
-        for name in FA_STATES:
-            self._state(p, name)
-        for name, (where, text) in self.TOKEN_NOTE.items():
-            x, y = self.POS[name]
-            font = QFont("Courier New")
-            font.setPixelSize(16)
-            p.setFont(font)
-            p.setPen(self.NOTE)
-            if where == "right":
-                p.drawText(QPointF(x + self.R + 12, y + 5), text)
-            else:
-                p.drawText(QRectF(x - 80, y + self.R + 4, 160, 20), Qt.AlignCenter, text)
-
-        # legend
-        font = QFont("Segoe UI")
-        font.setPixelSize(15)
-        p.setFont(font)
-        p.setPen(QColor("#888899"))
-        for i, line in enumerate((
-            "double green circle = accepting state",
-            "a character with no transition = lexical error",
-            "a word accepted in q1 is checked against the reserved words",
-        )):
-            p.drawText(QPointF(560, 4 + i * 18), line)
+        for node in self._nodes:
+            cx, cy = self._pos[id(node)]
+            w = self._w[id(node)]
+            rect = QRectF(cx - w / 2, cy - half, w, self.NODE_H)
+            color = QColor(node_color(node.label))
+            p.setPen(QPen(color, 2))
+            p.setBrush(self.FILL)
+            p.drawRoundedRect(rect, 8, 8)
+            p.setPen(color)
+            p.drawText(rect, Qt.AlignCenter, node.label)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -465,26 +432,25 @@ class ResultsPanel(QWidget):
         self.com_table = make_table(["Line:Col", "Comment  (newlines shown as \\n)"], [100])
         self.err_table = make_table(["Line:Col", "Message"], [100])
 
-        # finite automaton: diagram on top, transition table below
-        self.fa_diagram = FADiagram()
-        fa_scroll = QScrollArea()
-        fa_scroll.setWidgetResizable(True)
-        fa_scroll.setWidget(self.fa_diagram)
-        self.fa_table = make_table(["From", "On", "To", "To accepts"], [80, 240, 80])
-        for src, label, dst in FA_TRANSITIONS:
-            accepts = FA_STATES[dst][1]
-            add_row(self.fa_table, (src, label, dst, accepts or "-"),
-                    colors={3: COLOR_RESERVED if accepts else "#888899"})
-        fa_split = QTabWidget()
-        fa_split.addTab(fa_scroll, "Diagram")
-        fa_split.addTab(self.fa_table, "Transition table")
+        # syntax tree: drawn diagram + the same tree as plain text
+        self.tree_diagram = TreeDiagram()
+        tree_scroll = QScrollArea()
+        tree_scroll.setWidgetResizable(True)
+        tree_scroll.setWidget(self.tree_diagram)
+        self.tree_text = QTextEdit()
+        self.tree_text.setReadOnly(True)
+        self.tree_text.setLineWrapMode(QTextEdit.NoWrap)
+        self.tree_text.setFont(QFont("Courier New", 13))
+        tree_tabs = QTabWidget()
+        tree_tabs.addTab(tree_scroll, "Diagram")
+        tree_tabs.addTab(self.tree_text, "Text")
 
         self.tabs.addTab(titled("Token List", self.tok_table), "⬡  Tokens")
         self.tabs.addTab(titled("Token Stream", self.stream_output), "≡  Stream")
         self.tabs.addTab(titled("Symbol Table", self.sym_table), "𝑆  Symbols")
         self.tabs.addTab(titled("Comments (ignored by the scanner)", self.com_table), "//  Comments")
-        self.tabs.addTab(titled("Lexical Errors", self.err_table), "⚠  Errors")
-        self.tabs.addTab(titled("Finite Automaton (FA) of the scanner", fa_split), "◎  FA")
+        self.tabs.addTab(titled("Errors (lexical and syntax)", self.err_table), "⚠  Errors")
+        self.tabs.addTab(titled("Syntax Tree", tree_tabs), "🌳  Syntax Tree")
         layout.addWidget(self.tabs)
 
         for table in (self.tok_table, self.sym_table, self.com_table, self.err_table):
@@ -499,7 +465,8 @@ class ResultsPanel(QWidget):
         if span:
             self.span_selected.emit(int(span[0]), int(span[1]), int(span[2]))
 
-    def show_results(self, lexer: Lexer):
+    def show_results(self, lexer: Lexer, root: Node | None = None,
+                     parse_error: ParseError | None = None):
         tokens = lexer.tokens
         ids = identifier_ids(tokens)  # identifier name -> id1, id2, ...
 
@@ -534,15 +501,35 @@ class ResultsPanel(QWidget):
             add_row(self.com_table, (f"{c.line}:{c.col}", c.lexeme.replace("\n", "\\n")),
                     span=(c.line, c.col, len(c.lexeme)), colors={1: "#888899"})
 
-        # errors
+        # errors (lexical ones first, then the syntax error if there is one)
         for e in lexer.errors:
             add_row(self.err_table, (f"{e.line}:{e.col}", e.message),
                     span=(e.line, e.col, e.length), colors={1: "#ff6666"})
+        if parse_error is not None:
+            add_row(self.err_table,
+                    (f"{parse_error.line}:{parse_error.col}", f"Syntax error: {parse_error.message}"),
+                    span=error_span(tokens, parse_error), colors={1: "#ff6666"})
+
+        # syntax tree
+        if root is not None:
+            self.tree_diagram.set_tree(root)
+            self.tree_text.setPlainText(draw_tree(root))
+        else:
+            if lexer.errors:
+                msg = "No syntax tree yet: fix the lexical errors first."
+            elif parse_error is not None:
+                msg = (f"No syntax tree: syntax error at {parse_error.line}:{parse_error.col}\n\n"
+                       f"{parse_error.message}")
+            else:
+                msg = "Analyze some source code to see its syntax tree."
+            self.tree_diagram.set_tree(None, msg)
+            self.tree_text.setPlainText(msg)
 
         self.tabs.setTabText(0, f"⬡  Tokens ({len(tokens)})")
         self.tabs.setTabText(2, f"𝑆  Symbols ({len(symbols)})")
         self.tabs.setTabText(3, f"//  Comments ({len(lexer.comments)})")
-        self.tabs.setTabText(4, f"⚠  Errors ({len(lexer.errors)})")
+        n_errors = len(lexer.errors) + (parse_error is not None)
+        self.tabs.setTabText(4, f"⚠  Errors ({n_errors})")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -552,11 +539,13 @@ class ResultsPanel(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Lexical Analyzer")
+        self.setWindowTitle("Lexer & Syntax Tree")
         self.resize(1280, 800)
         self.setMinimumSize(900, 600)
 
         self.lexer: Lexer | None = None
+        self.tree_root: Node | None = None
+        self.parse_error: ParseError | None = None
         self.error_spans: list[tuple[int, int, int]] = []
         self.hl_span: tuple[int, int, int] | None = None
         self._line_starts = [0]
@@ -586,7 +575,7 @@ class MainWindow(QMainWindow):
         title = QLabel("Cookies 🍪")
         title.setFont(QFont("Segoe UI", 20, QFont.Bold))
         title.setStyleSheet("color: #00ff88;")
-        subtitle = QLabel("Phase 1  ·  Lexical Analyzer")
+        subtitle = QLabel("Phase 1  ·  Lexical Analyzer      Phase 2  ·  Syntax Tree")
         subtitle.setStyleSheet("color: #555577; font-size: 11px;")
         header.addWidget(title)
         header.addSpacing(16)
@@ -763,10 +752,21 @@ class MainWindow(QMainWindow):
         tokens = lexer.tokenize()
         self.lexer = lexer
 
+        # phase 2: parse only when the scanner found no lexical errors
+        root, parse_error = None, None
+        if tokens and not lexer.errors:
+            try:
+                root = Parser(tokens, (lexer.line, lexer.col)).parse()
+            except ParseError as exc:
+                parse_error = exc
+        self.tree_root, self.parse_error = root, parse_error
+
         self._line_starts = [0] + [i + 1 for i, ch in enumerate(src) if ch == "\n"]
         self.error_spans = [(e.line, e.col, e.length) for e in lexer.errors]
+        if parse_error is not None:
+            self.error_spans.append(error_span(tokens, parse_error))
         self.hl_span = None
-        self.results.show_results(lexer)
+        self.results.show_results(lexer, root, parse_error)
         self._refresh_selections()
 
         n_tok, n_err = len(tokens), len(lexer.errors)
@@ -776,13 +776,19 @@ class MainWindow(QMainWindow):
                 f"✗  {n_err} lexical error(s)  |  {n_tok} tokens — see the Errors tab")
             if auto_tab:
                 self.results.tabs.setCurrentIndex(4)
+        elif parse_error is not None:
+            self.status.showMessage(
+                f"✗  Syntax error at {parse_error.line}:{parse_error.col} — {parse_error.message}")
+            if auto_tab:
+                self.results.tabs.setCurrentIndex(4)
         elif n_tok == 0:
             self.status.showMessage("Ready — enter source code to begin.")
         else:
             self.status.showMessage(
-                f"✓  Done — {n_tok} tokens, {n_sym} distinct identifiers  |  no lexical errors")
+                f"✓  Done — {n_tok} tokens, {n_sym} distinct identifiers  |  "
+                f"no errors, syntax tree built")
             if auto_tab and self.results.tabs.currentIndex() == 4:
-                self.results.tabs.setCurrentIndex(0)
+                self.results.tabs.setCurrentIndex(5)
 
     # ── highlighting in the source ───────────────────────────
     def _offset(self, line: int, col: int) -> int:
@@ -837,19 +843,27 @@ class MainWindow(QMainWindow):
             print_tokens(lexer.tokens)
             print_stream(lexer.tokens)
             print_symbol_table(lexer.tokens)
-            print_fa()
             if lexer.errors:
                 print(f"\n{len(lexer.errors)} lexical error(s):")
                 for e in lexer.errors:
                     print(f"  Line {e.line}, col {e.col}: {e.message}")
+                print("\nSyntax tree skipped because of the lexical errors above.")
             else:
                 print("\nLexical analysis completed with no errors.")
+                if self.tree_root is not None:
+                    print_syntax_tree(self.tree_root)
+                elif self.parse_error is not None:
+                    e = self.parse_error
+                    print("\n" + "=" * 56)
+                    print(" PHASE 2: SYNTAX TREE")
+                    print("=" * 56)
+                    print(f"Syntax error at line {e.line}, col {e.col}: {e.message}")
         return buf.getvalue()
 
     def save_results(self):
         self.analyze()
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save results", "lexer_output.txt", "Text files (*.txt)")
+            self, "Save results", "compiler_output.txt", "Text files (*.txt)")
         if not path:
             return
         try:
