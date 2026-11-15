@@ -575,7 +575,7 @@ class MainWindow(QMainWindow):
         title = QLabel("Cookies 🍪")
         title.setFont(QFont("Segoe UI", 20, QFont.Bold))
         title.setStyleSheet("color: #00ff88;")
-        subtitle = QLabel("Phase 1  ·  Lexical Analyzer      Phase 2  ·  Syntax Tree")
+        subtitle = QLabel("بلد ديمقراطى ,Phase 1  ·  Lexical Analyzer      Phase 2  ·  Syntax Tree")
         subtitle.setStyleSheet("color: #555577; font-size: 11px;")
         header.addWidget(title)
         header.addSpacing(16)
