@@ -1,28 +1,41 @@
 """
-Tiny Compiler - Phases 1-6  (PyQt5 GUI)
-    1 Lexical Analyzer   2 Syntax Tree   3 Semantic Analysis
-    4 Intermediate Code  5 Optimizer     6 Code Generator
+Tiny Compiler - Lexer + Hybrid  (PyQt5 GUI)
 Fundamentals of Programming Languages (CS314) - Future University in Egypt
 
-Run:      python lexer_gui.py
-Needs:    PyQt5   (pip install PyQt5)   and   the new lexer.py (arithmetic-only,
-          phases 1-6, saved as Lexer.py or lexer.py) in the same folder
+Run:      python GUI.py
+Needs:    PyQt5   (pip install PyQt5)   and, in the same folder:
+              Lexer.py    the arithmetic-only compiler, phases 1-6   (saved as Lexer.py or lexer.py)
+              Hybrid.py   the hybrid compiler, phases 1-4             (saved as Hybrid.py)
+          Without Hybrid.py the Lexer tab still works and the Hybrid tab explains what is missing.
 
+The window has two tabs with exactly the same layout:
+
+    Lexer   1 Lexical Analyzer   2 Syntax Tree   3 Semantic Analysis
+            4 Intermediate Code  5 Optimizer     6 Code Generator
+    Hybrid  1 Lexical Analyzer   2 Syntax Tree   3 Semantic Analysis
+            4 Direct Execution   (no intermediate code: the semantic tree is evaluated
+                                  statement by statement with the real values)
+
+Every tab has
 Left  : source code input, input values for the program's variables,
         quick examples, token reference
-Right : Tokens, Stream, Symbols, Comments, Errors, Syntax Tree,
-        Semantic, Intermediate, Optimizer, Assembly and Run tabs
+Right : Tokens, Stream, Symbols, Comments, Errors, Syntax Tree, Semantic, and then
+        Intermediate, Optimizer, Assembly and Run (Lexer)   or   Execution (Hybrid)
         - click a row to highlight that text in the source
         - lexical, syntax and semantic errors are underlined in red in the source
         - the language is arithmetic only: assignments with + - * / and parentheses
-        - from the syntax tree on, every variable is shown by its id (id1, id2, ...)
+        - Lexer : from the syntax tree on, every variable is shown by its id (id1, id2, ...)
+          Hybrid: every variable is shown as V1, V2, ... and '=' / ':=' are shown as 'is'
         - variables used before being assigned get an input box on the
           left: their values decide int / float (one float -> everything is float,
           and the semantic tree shows each conversion as an inttofloat node)
-        - the Assembly tab has a register-count box (spills appear when it is small).
+        - Lexer : the Assembly tab has a register-count box (spills appear when it is small).
           The assembly only uses LD/STR/ADD/SUB/MUL/DIV/HALT (F-suffix for floats):
           there is no inttofloat or move instruction, LDF does the int -> float
           conversion while loading an int variable
+        - Hybrid: the Execution tab lists the statements; click one to see its tree with the real
+          values, the operations done and the result. The symbol table under it shows the type,
+          the final value and the history of the values of every identifier
 """
 
 from __future__ import annotations
@@ -46,20 +59,25 @@ from PyQt5.QtWidgets import (
 )
 
 
-def _load_compiler():
-    """Import the compiler module (saved as Lexer.py or lexer.py) that has phases 3-6."""
-    for name in ("Lexer", "lexer"):
+def _load_module(names, needs):
+    """Import the first module in `names` that has every attribute in `needs` (None if there is none)."""
+    for name in names:
         try:
             module = importlib.import_module(name)
         except ImportError:
             continue
-        if hasattr(module, "SemanticAnalyzer") and hasattr(module, "display_tree"):
+        if all(hasattr(module, attr) for attr in needs):
             return module
+    return None
+
+
+# the Lexer compiler (phases 1-6) is required, the Hybrid compiler (phases 1-4) is optional
+_c = _load_module(("Lexer", "lexer"), ("SemanticAnalyzer", "display_tree", "TACGenerator"))
+if _c is None:
     raise ImportError("Put the new lexer.py (the arithmetic-only version with phases 1-6) "
-                      "in the same folder as lexer_gui.py")
+                      "in the same folder as GUI.py")
+_h = _load_module(("Hybrid", "hybrid", "hybrid_compiler"), ("direct_execute", "v_ids", "to_hybrid"))
 
-
-_c = _load_compiler()
 SINGLE_CHAR_TOKENS = _c.SINGLE_CHAR_TOKENS
 Lexer, Node, ParseError, Parser = _c.Lexer, _c.Node, _c.ParseError, _c.Parser
 display_type, draw_tree, identifier_ids = _c.display_type, _c.draw_tree, _c.identifier_ids
@@ -72,6 +90,7 @@ RunError, run_tac, run_asm = _c.RunError, _c.run_tac, _c.run_asm
 display_tree, is_number, fmt_value = _c.display_tree, _c.is_number, _c.fmt_value
 phase_header, print_semantic = _c.phase_header, _c.print_semantic
 print_code, print_asm = _c.print_code, _c.print_asm
+
 
 # ─────────────────────────────────────────────────────────────
 # Style
@@ -105,6 +124,22 @@ QTabBar::tab:selected {
 QTabBar::tab:hover {
     color: #ccccee;
     background: #1e1e35;
+}
+QTabWidget#mainTabs::pane {
+    border: none;
+    border-top: 1px solid #2a2a4a;
+    background-color: transparent;
+}
+QTabBar#mainTabBar::tab {
+    padding: 9px 34px;
+    font-size: 14px;
+    font-weight: 700;
+    min-width: 70px;
+}
+QTabBar#mainTabBar::tab:selected {
+    background: #12121f;
+    color: #00ff88;
+    border-top: 3px solid #00ff88;
 }
 QPushButton {
     background-color: #1e1e35;
@@ -282,7 +317,7 @@ def type_color(token_type: str) -> str:
     return COLOR_OTHER
 
 
-EXAMPLES = [
+LEXER_EXAMPLES = [
     ("Project example", "y=x*2.0+z*3.0*r"),
     ("Int -> float", "position = initial + rate * 60"),
     ("Assignment :=", "x := 5;\ny := x + 2.5;"),
@@ -430,6 +465,58 @@ def split_log(entry: str) -> tuple[str, str]:
     return entry[:12].strip(), entry[12:].replace("   =>   ", "   →   ")
 
 
+HYBRID_EXAMPLES = [
+    ("Project example", "y=x*2.0+z*3.0*r"),
+    ("Int -> float", "position = initial + rate * 60"),
+    ("Assignment :=", "x := 5;\ny := x + 2.5;"),
+    ("Value history", "a := 2;\na := a * 3;\na := a + 4;\nb := a / 5"),
+    ("Parentheses", "a := (b + 2) * (b - 2) / 4"),
+    ("Comments", "x := 1;  %% line comment\n{ block\n  comment }\ny := 2;"),
+    ("Division by 0", "a := 10;\nb := a / (a - 10)"),
+    ("Lexical errors", "a = 3abc + 2. @ b : c"),
+    ("Syntax error", "x = 2 + * 3"),
+]
+
+
+def hybrid_node_color(label: str) -> str:
+    """Node colours for the Hybrid trees: V1, V2 ... are identifiers, 'is' / inttofloat are keywords."""
+    if label in ("is", "inttofloat"):
+        return COLOR_RESERVED
+    if _h.is_number(label):
+        return COLOR_NUMBER
+    if label[:1] == "V" and label[1:2].isdigit():      # V1, V2(float), ...
+        return COLOR_IDENT
+    return COLOR_OTHER
+
+
+def fill_token_reference(table, single_chars, ident_label, rename=None):
+    """Rows of the 'Token Table' tab. Both compilers share the list; only the token names differ
+    (`rename` maps a token name to the name shown, e.g. EQUAL -> IS in the Hybrid tab)."""
+    rename = rename or {}
+    for w in RESERVED_ORDER:
+        add_row(table, ("Reserved word", w, w.upper()), colors={2: COLOR_RESERVED})
+    for ch, name in single_chars.items():
+        add_row(table, ("Special symbol", ch, rename.get(name, name)))
+    add_row(table, ("Special symbol", ":=", rename.get("ASSIGN", "ASSIGN")))
+    add_row(table, ("Number", "digit+", "INT_NUM"), colors={2: COLOR_NUMBER})
+    add_row(table, ("Number", "digit+ . digit+", "FLOAT_NUM"), colors={2: COLOR_NUMBER})
+    add_row(table, ("Identifier", "letter (letter|digit|_)*", ident_label), colors={2: COLOR_IDENT})
+    add_row(table, ("Comment", "%% … end of line", "(skipped)"), colors={2: "#888899"})
+    add_row(table, ("Comment", "{ … }", "(skipped)"), colors={2: "#888899"})
+
+
+class _StatusProxy:
+    """Lets a page keep writing `self.status.showMessage(...)`: the text is remembered and sent to
+    the main window's status bar, which shows the message of the tab that is currently open."""
+
+    def __init__(self, page):
+        self.page = page
+
+    def showMessage(self, text: str):
+        self.page.status_text = text
+        self.page.status_changed.emit(text)
+
+
 # ─────────────────────────────────────────────────────────────
 # Syntax tree diagram
 # ─────────────────────────────────────────────────────────────
@@ -453,7 +540,7 @@ def error_span(tokens, err: ParseError) -> tuple[int, int, int]:
 
 
 class TreeDiagram(QWidget):
-    """Draws the syntax tree (the Node tree built by Lexer.Parser) with QPainter."""
+    """Draws a syntax tree (the Node tree built by the Parser of either compiler) with QPainter."""
 
     NODE_H, V_GAP, H_GAP, PAD = 34, 46, 16, 28
 
@@ -462,8 +549,10 @@ class TreeDiagram(QWidget):
     FILL = QColor("#1a1a2e")
     HINT = QColor("#888899")
 
-    def __init__(self):
+    def __init__(self, color_fn=None, fit=False):
         super().__init__()
+        self.color_fn = color_fn or node_color      # label -> colour (Lexer and Hybrid differ)
+        self.fit = fit        # True: shrink the whole tree to the pane (no scrollbars) instead of scrolling
         self.root: Node | None = None
         self.message = "Analyze some source code to see its syntax tree."
         self._w: dict[int, int] = {}      # id(node) -> width of its box
@@ -472,7 +561,7 @@ class TreeDiagram(QWidget):
         self._nodes: list[Node] = []
         self._max_depth = 0
         self._size = (300, 200)
-        self.setMinimumSize(300, 200)
+        self.setMinimumSize(*((120, 90) if fit else (300, 200)))
 
     @staticmethod
     def _font() -> QFont:
@@ -501,7 +590,8 @@ class TreeDiagram(QWidget):
             height = int(2 * self.PAD + (self._max_depth + 1) * self.NODE_H
                          + self._max_depth * self.V_GAP)
             self._size = (width, height)
-        self.setMinimumSize(*self._size)
+        if not self.fit:
+            self.setMinimumSize(*self._size)
         self.update()
 
     def _measure(self, node: Node) -> int:
@@ -546,7 +636,13 @@ class TreeDiagram(QWidget):
             return
 
         # centre the tree horizontally when the pane is wider than the tree
-        p.translate(max(0, (self.width() - self._size[0]) / 2) + self.PAD, 0)
+        if self.fit:    # scale the whole tree down so that it fits the pane, centred
+            sw, sh = self._size
+            k = min(1.0, self.width() / sw, self.height() / sh)
+            p.translate((self.width() - sw * k) / 2 + self.PAD * k, max(0, (self.height() - sh * k) / 2))
+            p.scale(k, k)
+        else:
+            p.translate(max(0, (self.width() - self._size[0]) / 2) + self.PAD, 0)
         half = self.NODE_H / 2
 
         p.setPen(QPen(self.EDGE, 2))
@@ -560,7 +656,7 @@ class TreeDiagram(QWidget):
             cx, cy = self._pos[id(node)]
             w = self._w[id(node)]
             rect = QRectF(cx - w / 2, cy - half, w, self.NODE_H)
-            color = QColor(node_color(node.label))
+            color = QColor(self.color_fn(node.label))
             p.setPen(QPen(color, 2))
             p.setBrush(self.FILL)
             p.drawRoundedRect(rect, 8, 8)
@@ -573,8 +669,14 @@ class TreeDiagram(QWidget):
 # ─────────────────────────────────────────────────────────────
 
 class ResultsPanel(QWidget):
+    """Phases 1-3 (tokens ... semantic analysis), the same for both compilers.
+
+    A subclass adds the tabs of the last phase(s) (_add_phase_tabs / show_extra) and says how
+    identifiers, trees and tokens are named (the hooks below)."""
+
     span_selected = pyqtSignal(int, int, int)  # line, col, length
-    regs_changed = pyqtSignal()                # the register count of the code generator changed
+
+    LEGEND_ID = "id3"                          # example identifier used in the legend of the semantic tree
 
     def __init__(self):
         super().__init__()
@@ -594,7 +696,7 @@ class ResultsPanel(QWidget):
         self.err_table = make_table(["Line:Col", "Message"], [100])
 
         # syntax tree: drawn diagram + the same tree as plain text
-        self.tree_diagram = TreeDiagram()
+        self.tree_diagram = TreeDiagram(self.label_color)
         tree_scroll = QScrollArea()
         tree_scroll.setWidgetResizable(True)
         tree_scroll.setWidget(self.tree_diagram)
@@ -617,13 +719,13 @@ class ResultsPanel(QWidget):
         self.sem_summary = make_text()
         self.sem_table = make_table(["ID", "Variable", "Role", "Entered", "Converted", "Type"],
                                     [60, 120, 150, 90, 90])
-        self.sem_diagram = TreeDiagram()
+        self.sem_diagram = TreeDiagram(self.label_color)
         self.sem_diagram.set_tree(None, "No semantic tree yet.")
         sem_scroll = QScrollArea()
         sem_scroll.setWidgetResizable(True)
         sem_scroll.setWidget(self.sem_diagram)
         legend = QLabel("inttofloat = an int converted to float  (float on top, original int below: "
-                        "60.0 / 60, id3(float) / id3(int))")
+                        "60.0 / 60, " + self.LEGEND_ID + "(float) / " + self.LEGEND_ID + "(int))")
         legend.setObjectName("section")
         typed_page = QWidget()
         tp = QVBoxLayout(typed_page)
@@ -636,6 +738,185 @@ class ResultsPanel(QWidget):
         sem_tabs.addTab(typed_page, "Semantic tree")
         self.tabs.addTab(titled("Semantic Analysis", sem_tabs), "⚙  Semantic")
 
+        self._add_phase_tabs()          # the last phase(s): different in each tab
+
+        layout.addWidget(self.tabs)
+
+        for table in (self.tok_table, self.sym_table, self.com_table, self.err_table):
+            table.itemSelectionChanged.connect(lambda t=table: self._row_selected(t))
+
+    # ── what differs between the compilers (see LexerResultsPanel / HybridResultsPanel) ──
+    def _add_phase_tabs(self):                      # tabs of the last phase(s)
+        raise NotImplementedError
+
+    def show_extra(self, extra, sem):               # fill them (extra = Pipeline / Execution, or None)
+        raise NotImplementedError
+
+    def ids_of(self, tokens) -> dict:               # identifier name -> id shown from the tokens on
+        raise NotImplementedError
+
+    def type_text(self, token, ids) -> str:         # "Token type" column
+        raise NotImplementedError
+
+    def stream_of(self, tokens, ids) -> str:        # the Stream tab
+        raise NotImplementedError
+
+    def syntax_tree(self, root):                    # tree as drawn in the Syntax Tree tab
+        raise NotImplementedError
+
+    def sem_tree(self, sem_root):                   # tree as drawn in the Semantic tab
+        raise NotImplementedError
+
+    def render_tree(self, node) -> str:             # a tree as text
+        raise NotImplementedError
+
+    def label_color(self, label) -> str:            # node colour in the diagrams
+        raise NotImplementedError
+
+    def _row_selected(self, table):
+        rows = table.selectionModel().selectedRows()
+        if not rows:
+            return
+        item = table.item(rows[0].row(), 0)
+        span = item.data(Qt.UserRole) if item else None
+        if span:
+            self.span_selected.emit(int(span[0]), int(span[1]), int(span[2]))
+
+    def show_results(self, lexer, root=None,
+                     parse_error=None, sem=None, pipe=None,
+                     sem_errors=(), missing=(), invalid=()):
+        tokens = lexer.tokens
+        self._tokens = tokens
+        ids = self.ids_of(tokens)  # identifier name -> id1 / V1, ...
+
+        for table in (self.tok_table, self.sym_table, self.com_table, self.err_table):
+            table.setRowCount(0)
+
+        # tokens (identifiers are shown as id1, id2, ...)
+        for i, t in enumerate(tokens, 1):
+            add_row(self.tok_table, (i, t.lexeme, self.type_text(t, ids), f"{t.line}:{t.col}"),
+                    span=(t.line, t.col, len(t.lexeme)), colors={2: type_color(t.type)})
+
+        # token stream (compact, source-like display)
+        self.stream_output.setPlainText(self.stream_of(tokens, ids))
+
+        # symbol table (first appearance order)
+        symbols: dict[str, list] = {}
+        for t in tokens:
+            if t.type == "IDENTIFIER":
+                entry = symbols.setdefault(t.lexeme, [t, 0])
+                entry[1] += 1
+        for name, (first, count) in symbols.items():
+            add_row(self.sym_table, (ids[name], name, f"{first.line}:{first.col}", count),
+                    span=(first.line, first.col, len(name)),
+                    colors={0: COLOR_IDENT, 1: COLOR_IDENT})
+
+        # comments
+        for c in lexer.comments:
+            add_row(self.com_table, (f"{c.line}:{c.col}", c.lexeme.replace("\n", "\\n")),
+                    span=(c.line, c.col, len(c.lexeme)), colors={1: "#888899"})
+
+        # errors (lexical ones first, then the syntax error if there is one)
+        for e in lexer.errors:
+            add_row(self.err_table, (f"{e.line}:{e.col}", e.message),
+                    span=(e.line, e.col, e.length), colors={1: "#ff6666"})
+        if parse_error is not None:
+            add_row(self.err_table,
+                    (f"{parse_error.line}:{parse_error.col}", f"Syntax error: {parse_error.message}"),
+                    span=error_span(tokens, parse_error), colors={1: "#ff6666"})
+        for e in sem_errors:
+            add_row(self.err_table, (f"{e.line}:{e.col}", f"Semantic error: {e.message}"),
+                    span=error_span(tokens, e), colors={1: "#ff6666"})
+
+        # syntax tree
+        if root is not None:
+            shown = self.syntax_tree(root)
+            self.tree_diagram.set_tree(shown)
+            self.tree_text.setPlainText(self.render_tree(shown))
+        else:
+            if lexer.errors:
+                msg = "No syntax tree yet: fix the lexical errors first."
+            elif parse_error is not None:
+                msg = (f"No syntax tree: syntax error at {parse_error.line}:{parse_error.col}\n\n"
+                       f"{parse_error.message}")
+            else:
+                msg = "Analyze some source code to see its syntax tree."
+            self.tree_diagram.set_tree(None, msg)
+            self.tree_text.setPlainText(msg)
+
+        self.tabs.setTabText(0, f"⬡  Tokens ({len(tokens)})")
+        self.tabs.setTabText(2, f"𝑆  Symbols ({len(symbols)})")
+        self.tabs.setTabText(3, f"//  Comments ({len(lexer.comments)})")
+        n_errors = len(lexer.errors) + (parse_error is not None) + len(sem_errors)
+        self.tabs.setTabText(4, f"⚠  Errors ({n_errors})")
+
+        self.show_semantic(tokens, root, sem, sem_errors, missing, invalid)
+        self.show_extra(pipe, sem)
+
+    # ── phase 3 ──────────────────────────────────────────────
+    def show_semantic(self, tokens, root, sem, sem_errors, missing, invalid):
+        self.sem_table.setRowCount(0)
+        ok = sem is not None and not sem.errors
+
+        if root is None or sem is None:
+            msg = "No semantic analysis yet: the program needs a valid syntax tree first."
+            self.sem_summary.setPlainText(msg)
+            self.sem_diagram.set_tree(None, msg)
+            self.tabs.setTabText(6, "⚙  Semantic")
+            return
+
+        lines = []
+        for e in sem_errors:
+            lines.append(f"Semantic error at {e.line}:{e.col}: {e.message}")
+        if missing:
+            lines.append("Waiting for input values: " + ", ".join(missing))
+            lines.append("  -> type them in the 'Input values' box on the left "
+                         "(an int like 5, or a float like 2.5).")
+        if invalid:
+            lines.append("Not a valid number (digits with an optional '.'): " + ", ".join(invalid))
+
+        if ok:
+            lines.append(f"Program type: {sem.prog_type}")
+            lines.append("")
+            lines.append("Float check:")
+            if sem.float_sources:
+                lines += [f"  float found: {s}" for s in sem.float_sources]
+                lines.append("  -> at least one float exists, so the WHOLE program is float")
+            else:
+                lines.append("  no float found -> the program is int")
+            if sem.conversions:
+                lines.append("")
+                lines.append("Conversions to float:")
+                lines += [f"  {c}" for c in sem.conversions]
+            ids = self.ids_of(tokens)
+            names = {i: n for n, i in ids.items()}  # id -> identifier name
+            if sem.entered:
+                lines.append("")
+                lines.append("Input values:")
+                lines += [f"  {i} ({names.get(i, i)}) = {t}"
+                          + (f"  ->  {sem.final_inputs[i]}" if sem.final_inputs[i] != t else "")
+                          for i, t in sem.entered.items()]
+
+            type_color_ = COLOR_NUMBER if sem.prog_type == "float" else COLOR_RESERVED
+            for ident, t in sem.symbols.items():
+                add_row(self.sem_table,
+                        (ident, names.get(ident, "?"), sem.roles[ident], sem.entered.get(ident, "-"),
+                         sem.final_inputs.get(ident, "-"), t),
+                        colors={0: COLOR_IDENT, 1: COLOR_IDENT, 5: type_color_})
+            self.sem_diagram.set_tree(self.sem_tree(sem.root))
+            self.tabs.setTabText(6, f"⚙  Semantic ({sem.prog_type})")
+        else:
+            self.sem_diagram.set_tree(None, "No semantic tree: see the Summary tab.")
+            self.tabs.setTabText(6, "⚙  Semantic")
+        self.sem_summary.setPlainText("\n".join(lines))
+
+
+class LexerResultsPanel(ResultsPanel):
+    """Results of the Lexer tab: phases 1-3 plus intermediate code, optimizer, assembly and run."""
+
+    regs_changed = pyqtSignal()                # the register count of the code generator changed
+
+    def _add_phase_tabs(self):
         # phase 4: three-address code
         self.tac_text = make_text()
         self.tabs.addTab(titled("Intermediate Code (three-address code)", self.tac_text),
@@ -698,152 +979,33 @@ class ResultsPanel(QWidget):
         rp.addWidget(self.run_text, 1)
         self.tabs.addTab(titled("Execution check (with the input values)", run_page), "▶  Run")
 
-        layout.addWidget(self.tabs)
+    # ── what differs from the Hybrid panel ───────────────────
+    def ids_of(self, tokens):
+        return identifier_ids(tokens)              # identifier name -> id1, id2, ...
 
-        for table in (self.tok_table, self.sym_table, self.com_table, self.err_table):
-            table.itemSelectionChanged.connect(lambda t=table: self._row_selected(t))
+    def type_text(self, t, ids):
+        return display_type(t, ids)
 
-    def _row_selected(self, table):
-        rows = table.selectionModel().selectedRows()
-        if not rows:
-            return
-        item = table.item(rows[0].row(), 0)
-        span = item.data(Qt.UserRole) if item else None
-        if span:
-            self.span_selected.emit(int(span[0]), int(span[1]), int(span[2]))
+    def stream_of(self, tokens, ids):
+        return "".join(ids[t.lexeme] if t.type == "IDENTIFIER" else t.lexeme for t in tokens)
+
+    def syntax_tree(self, root):
+        return root
+
+    def sem_tree(self, root):
+        return display_tree(root)
+
+    def render_tree(self, node):
+        return draw_tree(node)
+
+    def label_color(self, label):
+        return node_color(label)
 
     def regs(self) -> int:
         return self.regs_spin.value()
 
-    def show_results(self, lexer: Lexer, root: Node | None = None,
-                     parse_error: ParseError | None = None, sem=None, pipe=None,
-                     sem_errors=(), missing=(), invalid=()):
-        tokens = lexer.tokens
-        ids = identifier_ids(tokens)  # identifier name -> id1, id2, ...
-
-        for table in (self.tok_table, self.sym_table, self.com_table, self.err_table):
-            table.setRowCount(0)
-
-        # tokens (identifiers are shown as id1, id2, ...)
-        for i, t in enumerate(tokens, 1):
-            add_row(self.tok_table, (i, t.lexeme, display_type(t, ids), f"{t.line}:{t.col}"),
-                    span=(t.line, t.col, len(t.lexeme)), colors={2: type_color(t.type)})
-
-        # token stream (compact, source-like display)
-        stream = "".join(
-            ids[t.lexeme] if t.type == "IDENTIFIER" else t.lexeme
-            for t in tokens
-        )
-        self.stream_output.setPlainText(stream)
-
-        # symbol table (first appearance order)
-        symbols: dict[str, list] = {}
-        for t in tokens:
-            if t.type == "IDENTIFIER":
-                entry = symbols.setdefault(t.lexeme, [t, 0])
-                entry[1] += 1
-        for name, (first, count) in symbols.items():
-            add_row(self.sym_table, (ids[name], name, f"{first.line}:{first.col}", count),
-                    span=(first.line, first.col, len(name)),
-                    colors={0: COLOR_IDENT, 1: COLOR_IDENT})
-
-        # comments
-        for c in lexer.comments:
-            add_row(self.com_table, (f"{c.line}:{c.col}", c.lexeme.replace("\n", "\\n")),
-                    span=(c.line, c.col, len(c.lexeme)), colors={1: "#888899"})
-
-        # errors (lexical ones first, then the syntax error if there is one)
-        for e in lexer.errors:
-            add_row(self.err_table, (f"{e.line}:{e.col}", e.message),
-                    span=(e.line, e.col, e.length), colors={1: "#ff6666"})
-        if parse_error is not None:
-            add_row(self.err_table,
-                    (f"{parse_error.line}:{parse_error.col}", f"Syntax error: {parse_error.message}"),
-                    span=error_span(tokens, parse_error), colors={1: "#ff6666"})
-        for e in sem_errors:
-            add_row(self.err_table, (f"{e.line}:{e.col}", f"Semantic error: {e.message}"),
-                    span=error_span(tokens, e), colors={1: "#ff6666"})
-
-        # syntax tree
-        if root is not None:
-            self.tree_diagram.set_tree(root)
-            self.tree_text.setPlainText(draw_tree(root))
-        else:
-            if lexer.errors:
-                msg = "No syntax tree yet: fix the lexical errors first."
-            elif parse_error is not None:
-                msg = (f"No syntax tree: syntax error at {parse_error.line}:{parse_error.col}\n\n"
-                       f"{parse_error.message}")
-            else:
-                msg = "Analyze some source code to see its syntax tree."
-            self.tree_diagram.set_tree(None, msg)
-            self.tree_text.setPlainText(msg)
-
-        self.tabs.setTabText(0, f"⬡  Tokens ({len(tokens)})")
-        self.tabs.setTabText(2, f"𝑆  Symbols ({len(symbols)})")
-        self.tabs.setTabText(3, f"//  Comments ({len(lexer.comments)})")
-        n_errors = len(lexer.errors) + (parse_error is not None) + len(sem_errors)
-        self.tabs.setTabText(4, f"⚠  Errors ({n_errors})")
-
-        self.show_semantic(tokens, root, sem, sem_errors, missing, invalid)
-        self.show_codegen(pipe, sem)
-
-    # ── phase 3 ──────────────────────────────────────────────
-    def show_semantic(self, tokens, root, sem, sem_errors, missing, invalid):
-        self.sem_table.setRowCount(0)
-        ok = sem is not None and not sem.errors
-
-        if root is None or sem is None:
-            msg = "No semantic analysis yet: the program needs a valid syntax tree first."
-            self.sem_summary.setPlainText(msg)
-            self.sem_diagram.set_tree(None, msg)
-            self.tabs.setTabText(6, "⚙  Semantic")
-            return
-
-        lines = []
-        for e in sem_errors:
-            lines.append(f"Semantic error at {e.line}:{e.col}: {e.message}")
-        if missing:
-            lines.append("Waiting for input values: " + ", ".join(missing))
-            lines.append("  -> type them in the 'Input values' box on the left "
-                         "(an int like 5, or a float like 2.5).")
-        if invalid:
-            lines.append("Not a valid number (digits with an optional '.'): " + ", ".join(invalid))
-
-        if ok:
-            lines.append(f"Program type: {sem.prog_type}")
-            lines.append("")
-            lines.append("Float check:")
-            if sem.float_sources:
-                lines += [f"  float found: {s}" for s in sem.float_sources]
-                lines.append("  -> at least one float exists, so the WHOLE program is float")
-            else:
-                lines.append("  no float found -> the program is int")
-            if sem.conversions:
-                lines.append("")
-                lines.append("Conversions to float:")
-                lines += [f"  {c}" for c in sem.conversions]
-            ids = identifier_ids(tokens)
-            names = {i: n for n, i in ids.items()}  # id -> identifier name
-            if sem.entered:
-                lines.append("")
-                lines.append("Input values:")
-                lines += [f"  {i} ({names.get(i, i)}) = {t}"
-                          + (f"  ->  {sem.final_inputs[i]}" if sem.final_inputs[i] != t else "")
-                          for i, t in sem.entered.items()]
-
-            type_color_ = COLOR_NUMBER if sem.prog_type == "float" else COLOR_RESERVED
-            for ident, t in sem.symbols.items():
-                add_row(self.sem_table,
-                        (ident, names.get(ident, "?"), sem.roles[ident], sem.entered.get(ident, "-"),
-                         sem.final_inputs.get(ident, "-"), t),
-                        colors={0: COLOR_IDENT, 1: COLOR_IDENT, 5: type_color_})
-            self.sem_diagram.set_tree(display_tree(sem.root))
-            self.tabs.setTabText(6, f"⚙  Semantic ({sem.prog_type})")
-        else:
-            self.sem_diagram.set_tree(None, "No semantic tree: see the Summary tab.")
-            self.tabs.setTabText(6, "⚙  Semantic")
-        self.sem_summary.setPlainText("\n".join(lines))
+    def show_extra(self, extra, sem):
+        self.show_codegen(extra, sem)
 
     # ── phases 4-6 and the execution check ───────────────────
     def show_codegen(self, pipe, sem):
@@ -899,68 +1061,232 @@ class ResultsPanel(QWidget):
         self.tabs.setTabText(9, f"▤  Assembly ({len(pipe.asm)})")
         self.tabs.setTabText(10, "▶  Run")
 
+class HybridResultsPanel(ResultsPanel):
+    """Results of the Hybrid tab: phases 1-3 plus phase 4, direct execution.
 
-# ─────────────────────────────────────────────────────────────
-# Main Window
-# ─────────────────────────────────────────────────────────────
+    There is no intermediate code: the semantic tree is evaluated statement by statement with the
+    real values. The Execution tab lists the statements; the one selected shows its tree with the
+    real values, the operations performed and the result. The symbol table under it keeps the type,
+    the value and the history of every identifier."""
 
-class MainWindow(QMainWindow):
+    LEGEND_ID = "V3"
+
+    # ── what differs from the Lexer panel ────────────────────
+    def ids_of(self, tokens):
+        return _h.v_ids(tokens)                    # identifier name -> V1, V2, ...
+
+    def type_text(self, t, ids):
+        return _h.token_label(t, ids)              # V1 for identifiers, IS for '=' and ':='
+
+    def stream_of(self, tokens, ids):
+        return _h.stream_text(tokens, ids)
+
+    def syntax_tree(self, root):
+        return _h.to_hybrid(root)                  # '=' / ':=' drawn as 'is'
+
+    def sem_tree(self, root):
+        return _h.to_hybrid(_h.display_tree(root))
+
+    def render_tree(self, node):
+        return _h.draw_tree(node)
+
+    def label_color(self, label):
+        return hybrid_node_color(label)
+
+    # ── phase 4: direct execution ────────────────────────────
+    def _add_phase_tabs(self):
+        self._steps = []                            # the Step objects, in the order of the table
+        self.run_status = QLabel("")
+        self.run_status.setObjectName("header")
+
+        self.steps_table = make_table(["#", "Statement", "Result"], [32, 160])
+        self.step_title = QLabel("")
+        self.step_title.setObjectName("section")
+        self.step_title.setWordWrap(True)
+        self.step_tree = TreeDiagram(self.label_color, fit=True)    # fits the pane: no scrolling
+        self.step_tree.set_tree(None, "Nothing executed yet.")
+        self.val_table = make_table(["ID", "Variable", "Type", "Value", "History"],
+                                    [70, 140, 130, 130])
+
+        detail_page = QWidget()
+        dl = QVBoxLayout(detail_page)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.addWidget(self.step_title)
+        dl.addWidget(self.step_tree, 1)
+
+        top = QSplitter(Qt.Horizontal)
+        top.addWidget(titled("Statements", self.steps_table))
+        top.addWidget(detail_page)
+        top.setSizes([250, 610])
+
+        body = QSplitter(Qt.Vertical)
+        body.addWidget(top)
+        body.addWidget(titled("Symbol table (identifiers and their values)", self.val_table))
+        body.setSizes([330, 300])
+
+        run_page = QWidget()
+        rp = QVBoxLayout(run_page)
+        rp.setContentsMargins(0, 0, 0, 0)
+        rp.addWidget(self.run_status)
+        rp.addWidget(body, 1)
+        self.tabs.addTab(titled("Direct Execution (no intermediate code)", run_page), "▶  Execution")
+
+        for table in (self.steps_table, self.val_table):
+            table.itemSelectionChanged.connect(lambda t=table: self._row_selected(t))
+        self.steps_table.itemSelectionChanged.connect(self._step_selected)
+
+    def _step_selected(self):
+        rows = self.steps_table.selectionModel().selectedRows()
+        if rows:
+            self._fill_step(rows[0].row())
+
+    def _fill_step(self, index: int):
+        if not 0 <= index < len(self._steps):
+            return
+        step = self._steps[index]
+        if step.error:
+            self.step_title.setText(f"Step {step.n}:  {step.text}    →    error: {step.error}")
+            self.step_tree.set_tree(step.before)
+        else:
+            self.step_title.setText(f"Step {step.n}:  {step.text}    →    "
+                                    f"{step.target} = {_h.fmt_value(step.value)}")
+            # one tree: the statement with the real values, and the result under the assigned variable
+            target, expr = step.before.children
+            self.step_tree.set_tree(_h.Node("is", [step.after, expr]))
+
+    def show_extra(self, ex, sem):
+        rows = self.steps_table.selectionModel().selectedRows()
+        previous = rows[0].row() if rows else -1    # keep the selected step while the user types
+        self.steps_table.setRowCount(0)
+        self.val_table.setRowCount(0)
+        self._steps = []
+
+        if ex is None:
+            if sem is None:
+                msg = "Nothing to execute yet: the program needs a valid syntax tree first."
+            else:
+                msg = ("Nothing to execute yet: finish the semantic analysis first\n"
+                       "(see the Semantic tab - input values or errors).")
+            self.step_tree.set_tree(None, msg)
+            self.step_title.setText("")
+            self.run_status.setText("")
+            self.tabs.setTabText(7, "▶  Execution")
+            return
+
+        # statements
+        self._steps = list(ex.steps)
+        for step in ex.steps:
+            if step.error:
+                add_row(self.steps_table, (step.n, step.text, "error"),
+                        span=step.span, colors={2: "#ff6666"})
+            else:
+                add_row(self.steps_table, (step.n, step.text, f"{step.target} = {_h.fmt_value(step.value)}"),
+                        span=step.span, colors={2: COLOR_NUMBER})
+
+        # symbol table with the values (identifier, name, type, final value, history)
+        names = {i: n for n, i in self.ids_of(self._tokens).items()}
+        first = {}
+        for t in self._tokens:
+            if t.type == "IDENTIFIER":
+                first.setdefault(t.lexeme, t)
+        type_color_ = COLOR_NUMBER if sem.prog_type == "float" else COLOR_RESERVED
+        for ident, typ in sem.symbols.items():
+            name = names.get(ident, "?")
+            tok = first.get(name)
+            value = _h.fmt_value(ex.final[ident]) if ident in ex.final else "-"
+            add_row(self.val_table, (ident, name, typ, value, _h.history_text(ex, ident)),
+                    span=(tok.line, tok.col, len(name)) if tok else None,
+                    colors={0: COLOR_IDENT, 1: COLOR_IDENT, 2: type_color_, 3: COLOR_NUMBER})
+
+        # show a step (the failing one if the run stopped) without moving the cursor in the source
+        if ex.steps:
+            if ex.error:
+                row = len(ex.steps) - 1
+            else:
+                row = previous if 0 <= previous < len(ex.steps) else 0
+            self.steps_table.blockSignals(True)
+            self.steps_table.selectRow(row)
+            self.steps_table.blockSignals(False)
+            self._fill_step(row)
+        else:
+            self.step_tree.set_tree(None, ex.error or "Nothing was executed.")
+            self.step_title.setText("")
+
+        if ex.error:
+            self.run_status.setText(f"✗  Run-time error: {ex.error}")
+            self.run_status.setStyleSheet("color: #ff6666;")
+        else:
+            self.run_status.setText(f"✓  Executed {len(ex.steps)} statement(s)")
+            self.run_status.setStyleSheet("color: #00ff88;")
+        self.tabs.setTabText(7, f"▶  Execution ({len(ex.steps)})")
+
+
+class CompilerPage(QWidget):
+    """One compiler tab: the input panel on the left, the results of every phase on the right.
+
+    Both tabs use this layout. A subclass chooses the engine module (`mod`), the examples and the
+    results panel, and says how the last phase is run (`build_extra`) and reported."""
+
+    status_changed = pyqtSignal(str)        # new status-bar message (shown by the main window)
+
+    mod = None                              # the engine module: Lexer.py or Hybrid.py
+    EXAMPLES: list = []                     # (button label, source code)
+    SUBTITLE = ""                           # phases listed in the window header
+    SAVE_NAME = "compiler_output.txt"
+    LATER_PHASES = "3-6"                    # phases that wait for the input values
+
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Tiny Compiler")
-        self.resize(1280, 800)
-        self.setMinimumSize(900, 600)
-
-        self.lexer: Lexer | None = None
+        self.lexer = None
         self.tree_root: Node | None = None
-        self.parse_error: ParseError | None = None
+        self.parse_error = None
         self.error_spans: list[tuple[int, int, int]] = []
         self.hl_span: tuple[int, int, int] | None = None
         self._line_starts = [0]
         self.sem = None                              # SemanticResult of the last analysis
-        self.pipeline: Pipeline | None = None        # phases 4-6 output of the last analysis
+        self.pipeline = None                         # output of the last phase (Pipeline / Execution)
         self.input_edits: dict[str, QLineEdit] = {}  # one box per input variable, keyed by its name
         self._input_pairs: list[tuple[str, str]] = []  # (name, id) of the boxes currently shown
         self._remembered: dict[str, str] = {}        # last value typed for each variable name
+
+        self.status_text = "Ready — enter source code to begin."
+        self.status = _StatusProxy(self)
 
         self.live_timer = QTimer(self)
         self.live_timer.setSingleShot(True)
         self.live_timer.setInterval(300)
         self.live_timer.timeout.connect(lambda: self.analyze(auto_tab=False))
 
-        self._setup_ui()
-        self._setup_statusbar()
-        QShortcut(QKeySequence("Ctrl+Return"), self, activated=lambda: self.analyze())
+        self._build_ui()
 
-        self.source_edit.setPlainText(EXAMPLES[0][1])
+        self.source_edit.setPlainText(self.EXAMPLES[0][1])
         self.analyze()
 
+    # ── what a compiler tab has to provide ───────────────────
+    def make_results(self):
+        raise NotImplementedError
+
+    def fill_reference(self, table):
+        raise NotImplementedError
+
+    def build_extra(self, sem, names):
+        """Run the last phase(s) for a program with a valid semantic result."""
+        raise NotImplementedError
+
+    def done_message(self, n_tok, n_sym, sem, extra) -> str:
+        raise NotImplementedError
+
+    def report_text(self) -> str:
+        raise NotImplementedError
+
+    def extra_error_spans(self, extra) -> list:
+        """Source spans to underline because of the last phase (run-time errors)."""
+        return []
+
     # ── UI ───────────────────────────────────────────────────
-    def _setup_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        root = QVBoxLayout(central)
-        root.setContentsMargins(12, 12, 12, 8)
-        root.setSpacing(8)
-
-        # header
-        header = QHBoxLayout()
-        title = QLabel("Cookies 🍪")
-        title.setFont(QFont("Segoe UI", 20, QFont.Bold))
-        title.setStyleSheet("color: #00ff88;")
-        subtitle = QLabel("بلد ديمقراطى ,Phase 1  ·  Lexical Analyzer      Phase 2  ·  Syntax Tree      "
-                          "Phase 3  ·  Semantic      Phase 4-6  ·  Intermediate Code, Optimizer, Code Generator")
-        subtitle.setStyleSheet("color: #555577; font-size: 11px;")
-        header.addWidget(title)
-        header.addSpacing(16)
-        header.addWidget(subtitle)
-        header.addStretch()
-        root.addLayout(header)
-
-        line = QFrame()
-        line.setFrameShape(QFrame.HLine)
-        line.setStyleSheet("color: #2a2a4a;")
-        root.addWidget(line)
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 6, 0, 0)
 
         splitter = QSplitter(Qt.Horizontal)
 
@@ -999,7 +1325,7 @@ class MainWindow(QMainWindow):
         st.addWidget(ex_label)
         grid = QGridLayout()
         grid.setSpacing(4)
-        for i, (name, code) in enumerate(EXAMPLES):
+        for i, (name, code) in enumerate(self.EXAMPLES):
             btn = QPushButton(name)
             btn.setObjectName("secondary")
             btn.setFont(QFont("Segoe UI", 10))
@@ -1063,16 +1389,7 @@ class MainWindow(QMainWindow):
 
         # reference tab
         ref_table = make_table(["Class", "Lexeme / pattern", "Token"], [110, 150])
-        for w in RESERVED_ORDER:
-            add_row(ref_table, ("Reserved word", w, w.upper()), colors={2: COLOR_RESERVED})
-        for ch, name in SINGLE_CHAR_TOKENS.items():
-            add_row(ref_table, ("Special symbol", ch, name))
-        add_row(ref_table, ("Special symbol", ":=", "ASSIGN"))
-        add_row(ref_table, ("Number", "digit+", "INT_NUM"), colors={2: COLOR_NUMBER})
-        add_row(ref_table, ("Number", "digit+ . digit+", "FLOAT_NUM"), colors={2: COLOR_NUMBER})
-        add_row(ref_table, ("Identifier", "letter (letter|digit|_)*", "id1, id2, id3, …"), colors={2: COLOR_IDENT})
-        add_row(ref_table, ("Comment", "%% … end of line", "(skipped)"), colors={2: "#888899"})
-        add_row(ref_table, ("Comment", "{ … }", "(skipped)"), colors={2: "#888899"})
+        self.fill_reference(ref_table)
         ref_table.setSelectionMode(QAbstractItemView.NoSelection)
         ref_tab = QWidget()
         rt = QVBoxLayout(ref_tab)
@@ -1091,9 +1408,8 @@ class MainWindow(QMainWindow):
         out_label.setObjectName("section")
         right_layout.addWidget(out_label)
 
-        self.results = ResultsPanel()
+        self.results = self.make_results()
         self.results.span_selected.connect(self._highlight)
-        self.results.regs_changed.connect(lambda: self.analyze(auto_tab=False))
         right_layout.addWidget(self.results)
 
         splitter.addWidget(left)
@@ -1102,11 +1418,6 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([400, 840])
         root.addWidget(splitter, 1)
-
-    def _setup_statusbar(self):
-        self.status = QStatusBar()
-        self.setStatusBar(self.status)
-        self.status.showMessage("Ready — enter source code to begin.")
 
     # ── source handling ──────────────────────────────────────
     def _load_example(self, code: str):
@@ -1180,20 +1491,21 @@ class MainWindow(QMainWindow):
     # ── analysis ─────────────────────────────────────────────
     def analyze(self, auto_tab: bool = True):
         self.live_timer.stop()
+        m = self.mod                              # the engine of this tab
 
         src = self.source_edit.toPlainText()
-        lexer = Lexer(src)
+        lexer = m.Lexer(src)
         tokens = lexer.tokenize()
         self.lexer = lexer
 
         # phase 2: parse only when the scanner found no lexical errors
-        ids = identifier_ids(tokens)              # identifier name -> id1, id2, ...
+        ids = self.results.ids_of(tokens)         # identifier name -> id1, id2, ... / V1, V2, ...
         names = {i: n for n, i in ids.items()}    # id -> identifier name
         root, parse_error = None, None
         if tokens and not lexer.errors:
             try:
-                root = Parser(tokens, (lexer.line, lexer.col), ids).parse()
-            except ParseError as exc:
+                root = m.Parser(tokens, (lexer.line, lexer.col), ids).parse()
+            except m.ParseError as exc:
                 parse_error = exc
         self.tree_root, self.parse_error = root, parse_error
 
@@ -1204,7 +1516,7 @@ class MainWindow(QMainWindow):
         if root is not None:
             by_name = {n: v.strip() for n, v in self._remembered.items() if v.strip()}
             provided = {ids[n]: v for n, v in by_name.items() if n in ids}   # the analyzer works on ids
-            analyzer = SemanticAnalyzer(root, provided, None, names)
+            analyzer = m.SemanticAnalyzer(root, provided, None, names)
             sem = analyzer.analyze()
             pairs = [(names[i], i) for i in analyzer.inputs]
             self._sync_inputs(pairs)
@@ -1212,9 +1524,9 @@ class MainWindow(QMainWindow):
             if not sem_errors:
                 missing = [f"{n} ({i})" for n, i in pairs if not by_name.get(n)]
                 invalid = [f"{n} ({i})" for n, i in pairs
-                           if by_name.get(n) and not is_number(by_name[n])]
+                           if by_name.get(n) and not m.is_number(by_name[n])]
             if not sem.errors:
-                pipe = build_pipeline(sem, self.results.regs())
+                pipe = self.build_extra(sem, names)
         elif not tokens:
             self._sync_inputs([])
         self.sem, self.pipeline = sem, pipe
@@ -1225,6 +1537,8 @@ class MainWindow(QMainWindow):
             self.error_spans.append(error_span(tokens, parse_error))
         for e in sem_errors:
             self.error_spans.append(error_span(tokens, e))
+        if pipe is not None:
+            self.error_spans += self.extra_error_spans(pipe)
         self.hl_span = None
         self.results.show_results(lexer, root, parse_error, sem, pipe, sem_errors, missing, invalid)
         self._refresh_selections()
@@ -1252,16 +1566,11 @@ class MainWindow(QMainWindow):
             waiting = ", ".join(missing + invalid)
             self.status.showMessage(
                 f"✓  Syntax tree built  |  enter a valid value for {waiting} "
-                f"(Input values box, left) to continue with phases 3-6")
+                f"(Input values box, left) to continue with phases {self.LATER_PHASES}")
             if auto_tab and self.results.tabs.currentIndex() == 4:
                 self.results.tabs.setCurrentIndex(5)
         else:
-            agree, _ = run_report(sem, pipe.runs)
-            self.status.showMessage(
-                f"✓  Done — {n_tok} tokens, {n_sym} distinct identifiers  |  "
-                f"{sem.prog_type} program  |  {len(pipe.tac)} → {len(pipe.optimized)} instructions "
-                f"after optimization  |  "
-                + ("execution check OK" if agree else "execution check: see the Run tab"))
+            self.status.showMessage(self.done_message(n_tok, n_sym, sem, pipe))
             if auto_tab and self.results.tabs.currentIndex() == 4:
                 self.results.tabs.setCurrentIndex(5)
 
@@ -1309,7 +1618,49 @@ class MainWindow(QMainWindow):
         self.source_edit.setTextCursor(cursor)
         self.source_edit.ensureCursorVisible()
 
-    # ── save ─────────────────────────────────────────────────
+    def save_results(self):
+        self.analyze()
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save results", self.SAVE_NAME, "Text files (*.txt)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.report_text())
+        except OSError as exc:
+            QMessageBox.critical(self, "Save results", f"Could not save the file:\n{exc}")
+            return
+        self.status.showMessage(f"✓  Results saved to {path}")
+
+
+class LexerPage(CompilerPage):
+    """The Lexer tab: phases 1-6 (lexer, syntax tree, semantic, intermediate code, optimizer, code generator)."""
+
+    mod = _c
+    EXAMPLES = LEXER_EXAMPLES
+    SUBTITLE = ("بلد ديمقراطى ,Phase 1  ·  Lexical Analyzer      Phase 2  ·  Syntax Tree      "
+                "Phase 3  ·  Semantic      Phase 4-6  ·  Intermediate Code, Optimizer, Code Generator")
+    SAVE_NAME = "compiler_output.txt"
+    LATER_PHASES = "3-6"
+
+    def make_results(self):
+        results = LexerResultsPanel()
+        results.regs_changed.connect(lambda: self.analyze(auto_tab=False))
+        return results
+
+    def fill_reference(self, table):
+        fill_token_reference(table, SINGLE_CHAR_TOKENS, "id1, id2, id3, …")
+
+    def build_extra(self, sem, names):
+        return build_pipeline(sem, self.results.regs())
+
+    def done_message(self, n_tok, n_sym, sem, pipe) -> str:
+        agree, _ = run_report(sem, pipe.runs)
+        return (f"✓  Done — {n_tok} tokens, {n_sym} distinct identifiers  |  "
+                f"{sem.prog_type} program  |  {len(pipe.tac)} → {len(pipe.optimized)} instructions "
+                f"after optimization  |  "
+                + ("execution check OK" if agree else "execution check: see the Run tab"))
+
     def report_text(self) -> str:
         lexer = self.lexer
         buf = io.StringIO()
@@ -1358,19 +1709,169 @@ class MainWindow(QMainWindow):
                 print("\n".join(run_report(sem, pipe.runs)[1]))
         return buf.getvalue()
 
-    def save_results(self):
-        self.analyze()
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save results", "compiler_output.txt", "Text files (*.txt)")
-        if not path:
-            return
+
+class HybridPage(CompilerPage):
+    """The Hybrid tab: phases 1-4 (lexer, syntax tree, semantic, direct execution of the semantic tree)."""
+
+    mod = _h
+    EXAMPLES = HYBRID_EXAMPLES
+    SUBTITLE = ("بلد ديمقراطى ,Phase 1  ·  Lexical Analyzer      Phase 2  ·  Syntax Tree      "
+                "Phase 3  ·  Semantic      Phase 4  ·  Direct Execution (no intermediate code)")
+    SAVE_NAME = "hybrid_output.txt"
+    LATER_PHASES = "3-4"
+
+    def make_results(self):
+        return HybridResultsPanel()
+
+    def fill_reference(self, table):
+        fill_token_reference(table, _h.SINGLE_CHAR_TOKENS, "V1, V2, V3, …",
+                             rename={"EQUAL": "IS", "ASSIGN": "IS"})
+
+    def build_extra(self, sem, names):
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(self.report_text())
-        except OSError as exc:
-            QMessageBox.critical(self, "Save results", f"Could not save the file:\n{exc}")
-            return
-        self.status.showMessage(f"✓  Results saved to {path}")
+            return _h.direct_execute(sem, names)
+        except Exception as exc:                # never let the GUI crash
+            return _h.Execution(initial={}, error=str(exc))
+
+    def extra_error_spans(self, ex):
+        # underline the variable of the statement that failed at run time
+        return [ex.steps[-1].span] if ex is not None and ex.error and ex.steps else []
+
+    def done_message(self, n_tok, n_sym, sem, ex) -> str:
+        if ex.error:
+            return f"✗  Run-time error — {ex.error}  |  see the Execution tab"
+        return (f"✓  Done — {n_tok} tokens, {n_sym} distinct identifiers  |  "
+                f"{sem.prog_type} program  |  {len(ex.steps)} statement(s) executed")
+
+    def report_text(self) -> str:
+        h, lexer = _h, self.lexer
+        vids = h.v_ids(lexer.tokens)                    # name -> V1, V2, ...
+        names = {v: n for n, v in vids.items()}         # V-id -> name
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            print(f"Source code: {self.source_edit.toPlainText()!r}\n")
+            h.print_tokens(lexer.tokens, vids)
+            h.print_stream(lexer.tokens, vids)
+            h.print_symbol_table(vids)
+            if lexer.errors:
+                print(f"\n{len(lexer.errors)} lexical error(s):")
+                for e in lexer.errors:
+                    print(f"  Line {e.line}, col {e.col}: {e.message}")
+                print("\nSyntax tree skipped because of the lexical errors above.")
+            else:
+                print("\nLexical analysis completed with no errors.")
+                if self.tree_root is not None:
+                    h.phase_header("PHASE 2: SYNTAX TREE")
+                    print(h.draw_tree(h.to_hybrid(self.tree_root)))
+                elif self.parse_error is not None:
+                    e = self.parse_error
+                    h.phase_header("PHASE 2: SYNTAX TREE")
+                    print(f"Syntax error at line {e.line}, col {e.col}: {e.message}")
+
+            sem, ex = self.sem, self.pipeline
+            if sem is not None:
+                h.phase_header("PHASE 3: SEMANTIC ANALYSIS")
+                h.print_semantic(sem, names)
+            if ex is not None:
+                h.phase_header("PHASE 4: DIRECT EXECUTION")
+                h.print_execution(sem, ex, names)
+        return buf.getvalue()
+
+
+def _missing_page(text: str) -> QWidget:
+    """Shown instead of a tab whose compiler module could not be imported."""
+    page = QWidget()
+    lay = QVBoxLayout(page)
+    label = QLabel(text)
+    label.setAlignment(Qt.AlignCenter)
+    label.setWordWrap(True)
+    lay.addWidget(label)
+    return page
+
+
+# ─────────────────────────────────────────────────────────────
+# Main Window
+# ─────────────────────────────────────────────────────────────
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Tiny Compiler")
+        self.resize(1280, 800)
+        self.setMinimumSize(900, 600)
+
+        self._setup_ui()
+        self._setup_statusbar()
+        self._on_tab_changed(self.main_tabs.currentIndex())
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._analyze_current)
+
+    # ── UI ───────────────────────────────────────────────────
+    def _setup_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(12, 12, 12, 8)
+        root.setSpacing(8)
+
+        # header
+        header = QHBoxLayout()
+        title = QLabel("Cookies 🍪")
+        title.setFont(QFont("Segoe UI", 20, QFont.Bold))
+        title.setStyleSheet("color: #00ff88;")
+        self.subtitle = QLabel("")                  # phases of the open tab
+        self.subtitle.setStyleSheet("color: #555577; font-size: 11px;")
+        header.addWidget(title)
+        header.addSpacing(16)
+        header.addWidget(self.subtitle)
+        header.addStretch()
+        root.addLayout(header)
+
+        line = QFrame()
+        line.setFrameShape(QFrame.HLine)
+        line.setStyleSheet("color: #2a2a4a;")
+        root.addWidget(line)
+
+        # one tab per compiler, both with the same GUI
+        self.main_tabs = QTabWidget()
+        self.main_tabs.setObjectName("mainTabs")
+        self.main_tabs.tabBar().setObjectName("mainTabBar")
+
+        self.lexer_page = LexerPage()
+        if _h is not None:
+            self.hybrid_page = HybridPage()
+        else:
+            self.hybrid_page = _missing_page(
+                "The Hybrid compiler was not found.\n\nPut Hybrid.py (the hybrid compiler, phases 1-4) "
+                "in the same folder as GUI.py and start the program again.")
+        self.main_tabs.addTab(self.lexer_page, "Lexer")
+        self.main_tabs.addTab(self.hybrid_page, "Hybrid")
+
+        for page in (self.lexer_page, self.hybrid_page):
+            if isinstance(page, CompilerPage):
+                page.status_changed.connect(lambda text, p=page: self._on_page_status(p, text))
+        self.main_tabs.currentChanged.connect(self._on_tab_changed)
+        root.addWidget(self.main_tabs, 1)
+
+    def _setup_statusbar(self):
+        self.status = QStatusBar()
+        self.setStatusBar(self.status)
+        self.status.showMessage("Ready — enter source code to begin.")
+
+    # ── tabs ─────────────────────────────────────────────────
+    def _on_page_status(self, page, text: str):
+        if self.main_tabs.currentWidget() is page:
+            self.status.showMessage(text)
+
+    def _on_tab_changed(self, index: int):
+        page = self.main_tabs.widget(index)
+        is_compiler = isinstance(page, CompilerPage)       # the placeholder page has neither
+        self.subtitle.setText(page.SUBTITLE if is_compiler else "")
+        self.status.showMessage(page.status_text if is_compiler else "")
+
+    def _analyze_current(self):
+        page = self.main_tabs.currentWidget()
+        if isinstance(page, CompilerPage):
+            page.analyze()
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1379,7 +1880,7 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("Lexical Analyzer")
+    app.setApplicationName("Tiny Compiler")
 
     palette = QPalette()
     palette.setColor(QPalette.Window, QColor("#0f0f1a"))
