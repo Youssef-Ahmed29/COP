@@ -1,55 +1,3 @@
-"""
-Tiny Compiler (arithmetic only)
-Fundamentals of Programming Languages (CS314) - Future University in Egypt
-
-    Phase 1: Lexical Analyzer (Scanner)
-    Phase 2: Syntax Tree (Parser)
-    Phase 3: Semantic Analysis   (asks the user for values, int -> float shown with inttofloat nodes)
-    Phase 4: Intermediate Code   (three-address code)
-    Phase 5: Code Optimizer
-    Phase 6: Code Generator      (assembly: only LD/STR/ADD/SUB/MUL/DIV + HALT, F-suffix for floats)
-    Extra  : the three programs are executed and compared (sanity check)
-
-Usage:
-    python lexer.py "y=x*2.0+z*3.0*r"                 # source passed as an argument
-    python lexer.py -f program.txt                    # source read from a file
-    python lexer.py                                   # prompts for the source code
-    python lexer.py --vars x=2,z=3,r=1 "..."          # give the input values on the command line
-    python lexer.py --regs 4 ...                      # registers available to the code generator
-    python lexer.py --no-run ...                      # skip the execution check
-    python lexer.py --show-comments ...               # also list the comments found
-
-Token classes (from the project sheet):
-    Reserved words : if then else end repeat until read write   (recognized by the scanner only)
-    Special symbols: + - * / =  <  (  )  ;  :=  { }
-    Numbers        : unsigned integers (INT_NUM)  -> also unsigned floats (FLOAT_NUM),
-                     because the source must contain both int and float
-    Identifiers    : letter followed by letters, digits or _
-                     (shown as id1, id2, ... in order of first appearance)
-    Comments       : %% ... (to end of line)   and   { ... }
-
-Grammar used by the parser (arithmetic only):
-    program     -> assign-stmt { ; assign-stmt }
-    assign-stmt -> identifier ( := | = ) exp
-    exp         -> term { ( + | - ) term }
-    term        -> factor { ( * | / ) factor }
-    factor      -> ( exp ) | number | identifier
-
-Semantic rules (Phase 3):
-    * every variable that is used before it has been assigned is an INPUT variable:
-      its value is asked from the user, and its type (int / float) comes from the
-      value that was typed;
-    * if ONE float exists anywhere (a float literal or a float input value) the whole
-      program becomes float: every int literal and int input value is converted. The
-      semantic tree draws a conversion as   float -> inttofloat -> int   (60.0 / 60, or
-      id3(float) / id3(int) for a variable) and the intermediate code makes it explicit:
-          temp1 = inttofloat(id3)
-    * in an all-int program `/` is integer division (truncates toward zero).
-
-From Phase 2 on, every variable is referred to by its identifier id (id1, id2, ...)
-from the lexical phase, never by its name.
-"""
-
 import argparse
 import copy
 import math
@@ -61,7 +9,7 @@ from dataclasses import dataclass, field
 # --------------------------------------------------------------------------- #
 # Token definitions
 # --------------------------------------------------------------------------- #
-RESERVED_WORDS = {"if", "then", "else", "end", "repeat", "until", "read", "write"}
+RESERVED_WORDS = ("if", "then", "else", "end", "repeat", "until", "read", "write")
 
 SINGLE_CHAR_TOKENS = {
     "+": "PLUS",
@@ -82,6 +30,8 @@ class Token:
     lexeme: str
     line: int
     col: int
+    fa: str = ""  # name of the finite automaton that accepted this token
+    path: str = ""  # states the FA went through, e.g.  1 -i-> 2 -f-> 3
 
 
 @dataclass
@@ -93,7 +43,177 @@ class LexError:
 
 
 # --------------------------------------------------------------------------- #
-# Scanner
+
+# --------------------------------------------------------------------------- #
+ERROR = "error"
+
+
+def is_letter(ch: str) -> bool:
+    return ch.isascii() and ch.isalpha()
+
+
+def is_digit(ch: str) -> bool:
+    return ch.isascii() and ch.isdigit()
+
+
+def _show(ch: str) -> str:
+    """How a character is written on an arrow."""
+    return {" ": "space", "\t": "\\t", "\r": "\\r", "\n": "\\n"}.get(ch, ch)
+
+
+def _eq(c: str):
+    return lambda ch, c=c: ch == c
+
+
+@dataclass
+class FA:
+    name: str
+    token: str
+    trans: dict
+    other: dict = field(default_factory=dict)
+    finals: frozenset = frozenset()  # the final (accepting) state(s), e.g. {"3"} for 'if'
+    start: str = "1"
+    # when one FA recognizes several tokens: final state -> token type (e.g. 2 -> LPAREN, 3 -> RPAREN)
+    final_tokens: dict = field(default_factory=dict)
+
+    def token_for(self, state: str) -> str:
+        """Token type produced when the FA stops in `state`."""
+        return self.final_tokens.get(state, self.token)
+
+    def step(self, state: str, ch: str) -> str:
+        if state == ERROR:
+            return ERROR  # error --all--> error
+        for _, test, nxt in self.trans.get(state, []):
+            if test(ch):
+                return nxt
+        return self.other.get(state, ERROR)
+
+    def run(self, src: str, pos: int) -> tuple[int, str, str]:
+        """Longest accepted prefix of src[pos:]: (length, path taken, final state reached)."""
+
+        state, i = self.start, pos
+        path = [state]
+        best_len, best_steps, best_state = 0, 0, ""
+        while i < len(src):
+            state = self.step(state, src[i])
+            if state == ERROR:
+                break
+            path.append(f"-{_show(src[i])}-> {state}")
+            i += 1
+            if state in self.finals:
+                best_len, best_steps, best_state = i - pos, len(path), state
+        return best_len, " ".join(path[:best_steps]), best_state
+
+    def states(self) -> list[str]:
+        """States reachable from the start state, in the order they are first reached."""
+        order, todo = [], [self.start]
+        while todo:
+            s = todo.pop(0)
+            if s in order or s == ERROR:
+                continue
+            order.append(s)
+            todo += [n for _, _, n in self.trans.get(s, [])] + [self.other.get(s, ERROR)]
+        return order
+
+    def finals_text(self) -> str:
+        """'3', or '2 (LPAREN), 3 (RPAREN)' when each final state gives its own token."""
+        if self.final_tokens:
+            return ", ".join(f"{st} ({self.token_for(st)})" for st in sorted(self.finals))
+        return ", ".join(sorted(self.finals))
+
+    def other_label(self, state: str) -> str:
+        """Label of the 'every other character' arrow: all, ~x, ~(x|y), or ~{(, )} for brackets."""
+        labels = [label for label, _, _ in self.trans.get(state, [])]
+        if not labels:
+            return "all"
+        if len(labels) == 1 and "|" not in labels[0]:
+            return "~" + labels[0]
+        if any(ch in label for label in labels for ch in "()"):
+            return "~{" + ", ".join(labels) + "}"  # ~((|)) would be unreadable
+        return "~(" + "|".join(labels) + ")"
+
+    def describe(self) -> list[str]:
+
+        out = [f"FA for {self.name}   (token {self.token}, start state {self.start}, "
+               f"final state {self.finals_text()})"]
+        for s in self.states():
+            for label, _, nxt in self.trans.get(s, []):
+                out.append(f"    {s:<6}--{label}-->  {nxt}")
+            out.append(f"    {s:<6}--{self.other_label(s)}-->  {self.other.get(s, ERROR)}")
+        out.append(f"    {ERROR:<6}--all-->  {ERROR}      (all = any character)")
+        return out
+
+
+def word_fa(text: str, token: str, name: str | None = None) -> FA:
+    """FA that accepts exactly `text`: 1 -c1-> 2 -c2-> ... -cn-> n+1 (n+1 is the final state)."""
+    states = [str(k) for k in range(1, len(text) + 2)]
+    trans = {states[k]: [(text[k], _eq(text[k]), states[k + 1])] for k in range(len(text))}
+    return FA(name or f"'{text}'", token, trans, finals=frozenset({states[-1]}))
+
+
+# identifier:  letter (letter | digit | _)*
+IDENTIFIER_FA = FA("identifier", "IDENTIFIER", {
+    "1": [("letter", is_letter, "2")],
+    "2": [("letter|digit|_", lambda ch: is_letter(ch) or is_digit(ch) or ch == "_", "2")],
+}, finals=frozenset({"2"}))
+
+# integer number:  digit+
+INT_FA = FA("integer number", "INT_NUM", {
+    "1": [("digit", is_digit, "2")],
+    "2": [("digit", is_digit, "2")],
+}, finals=frozenset({"2"}))
+
+# float number:  digit+ . digit+
+FLOAT_FA = FA("float number", "FLOAT_NUM", {
+    "1": [("digit", is_digit, "2")],
+    "2": [("digit", is_digit, "2"), (".", _eq("."), "3")],
+    "3": [("digit", is_digit, "4")],
+    "4": [("digit", is_digit, "4")],
+}, finals=frozenset({"4"}))
+
+# parentheses:  one FA for both  (  and  )
+#   1 --(--> 2   final state 2 gives LPAREN
+#   2 --)--> 3   final state 3 gives RPAREN
+# The scanner keeps this FA "open" between the two brackets: a '(' takes it 1 -> 2 and the
+# matching ')' continues from state 2 -> 3 (see Lexer._paren_match). Each bracket is one token.
+PAREN_FA = FA("parentheses ( )", "LPAREN / RPAREN", {
+    "1": [("(", _eq("("), "2")],
+    "2": [(")", _eq(")"), "3")],
+}, finals=frozenset({"2", "3"}), final_tokens={"2": "LPAREN", "3": "RPAREN"})
+
+# line comment:  %% followed by anything up to the end of the line
+LINE_COMMENT_FA = FA("comment %%", "COMMENT", {
+    "1": [("%", _eq("%"), "2")],
+    "2": [("%", _eq("%"), "3")],
+    "3": [("\\n", _eq("\n"), ERROR)],
+}, other={"3": "3"}, finals=frozenset({"3"}))
+
+# block comment:  { anything except } }
+BLOCK_COMMENT_FA = FA("comment { }", "COMMENT", {
+    "1": [("{", _eq("{"), "2")],
+    "2": [("}", _eq("}"), "3")],
+}, other={"2": "2"}, finals=frozenset({"3"}))
+
+# white space (not a token, the scanner skips it)
+WHITESPACE_FA = FA("white space", "WHITESPACE", {
+    "1": [("space|\\t|\\r|\\n", lambda ch: ch in " \t\r\n", "2")],
+    "2": [("space|\\t|\\r|\\n", lambda ch: ch in " \t\r\n", "2")],
+}, finals=frozenset({"2"}))
+
+# Every FA, one per token. When two FAs accept the same length, the one listed
+# first wins, so the reserved words come before the identifier FA.
+ALL_FAS: list[FA] = (
+        [word_fa(w, w.upper(), f"reserved word '{w}'") for w in RESERVED_WORDS]
+        + [IDENTIFIER_FA, INT_FA, FLOAT_FA]
+        + [word_fa(":=", "ASSIGN", "assignment ':='")]
+        + [word_fa(s, t, f"symbol '{s}'") for s, t in SINGLE_CHAR_TOKENS.items() if s not in "()"]
+        + [PAREN_FA]
+        + [LINE_COMMENT_FA, BLOCK_COMMENT_FA, WHITESPACE_FA]
+)
+
+
+# --------------------------------------------------------------------------- #
+# Scanner: runs every FA at the current position and keeps the longest match
 # --------------------------------------------------------------------------- #
 class Lexer:
     def __init__(self, source: str):
@@ -104,6 +224,8 @@ class Lexer:
         self.tokens: list[Token] = []
         self.comments: list[Token] = []
         self.errors: list[LexError] = []
+        self.fas = ALL_FAS
+        self.open_parens = 0  # '(' seen so far that still wait for their ')'
 
     # -- helpers ----------------------------------------------------------- #
     def _peek(self, offset: int = 0) -> str:
@@ -120,121 +242,108 @@ class Lexer:
             self.col += 1
         return ch
 
-    def _emit(self, type_: str, lexeme: str, line: int, col: int):
-        self.tokens.append(Token(type_, lexeme, line, col))
+    def _advance_n(self, n: int):
+        for _ in range(n):
+            self._advance()
 
     def _error(self, msg: str, line: int, col: int, length: int = 1):
         self.errors.append(LexError(msg, line, col, length))
 
-    @staticmethod
-    def _is_letter(ch: str) -> bool:
-        return ch.isascii() and ch.isalpha()
+    def _paren_match(self) -> tuple[int, str, str]:
+        """The parentheses FA, one bracket per token:
+            '('  starts the FA in state 1:      1 -(-> 2          (LPAREN)
+            ')'  continues the FA of the '(':   2 -)-> 3          (RPAREN)
+        A ')' without an open '(' has no state 2 to continue from, so it is not accepted."""
+        ch = self._peek()
+        if ch == "(":
+            return 1, "1 -(-> 2", "2"
+        if ch == ")" and self.open_parens > 0:
+            return 1, "2 -)-> 3", "3"
+        return 0, "", ""
 
-    @staticmethod
-    def _is_digit(ch: str) -> bool:
-        return ch.isascii() and ch.isdigit()
+    def _longest_match(self) -> tuple[FA | None, int, str, str]:
+        """Run every FA from the current position; the longest accepted lexeme wins
+        (on a tie the FA listed first wins, e.g. 'if' beats identifier)."""
+        best_fa, best_len, best_path, best_state = None, 0, "", ""
+        for fa in self.fas:
+            if fa is PAREN_FA:
+                length, path, state = self._paren_match()
+            else:
+                length, path, state = fa.run(self.src, self.pos)
+            if length > best_len:
+                best_fa, best_len, best_path, best_state = fa, length, path, state
+        return best_fa, best_len, best_path, best_state
 
     # -- main loop --------------------------------------------------------- #
     def tokenize(self):
         while self.pos < len(self.src):
-            ch = self._peek()
             line, col = self.line, self.col
+            fa, length, path, end = self._longest_match()
 
-            # whitespace
-            if ch in " \t\r\n":
-                self._advance()
+            if fa is None:  # every FA ended in its error state
+                self._no_match(line, col)
+                continue
 
-            # line comment:  %% ....
-            elif ch == "%":
-                if self._peek(1) == "%":
-                    start = self.pos
-                    while self.pos < len(self.src) and self._peek() != "\n":
-                        self._advance()
-                    self.comments.append(Token("COMMENT", self.src[start:self.pos], line, col))
-                else:
-                    self._advance()
-                    self._error("Illegal character '%' (a comment must start with '%%')", line, col)
+            if fa.token in ("INT_NUM", "FLOAT_NUM") and self._bad_number(fa, length, line, col):
+                continue
 
-            # block comment:  { .... }
-            elif ch == "{":
-                start = self.pos
-                self._advance()
-                while self.pos < len(self.src) and self._peek() != "}":
-                    self._advance()
-                if self.pos >= len(self.src):
-                    self._error("Unterminated comment: missing '}'", line, col, self.pos - start)
-                else:
-                    self._advance()  # consume '}'
-                    self.comments.append(Token("COMMENT", self.src[start:self.pos], line, col))
-
-            elif ch == "}":
-                self._advance()
-                self._error("Unexpected '}' with no matching '{'", line, col)
-
-            # identifier / reserved word:  letter (letter | digit | _)*
-            elif self._is_letter(ch):
-                start = self.pos
-                while self._is_letter(self._peek()) or self._is_digit(self._peek()) or self._peek() == "_":
-                    self._advance()
-                lexeme = self.src[start:self.pos]
-                if lexeme in RESERVED_WORDS:
-                    self._emit(lexeme.upper(), lexeme, line, col)
-                else:
-                    self._emit("IDENTIFIER", lexeme, line, col)
-
-            # number:  digit+ [ . digit+ ]
-            elif self._is_digit(ch):
-                self._scan_number(line, col)
-
-            # assignment  :=
-            elif ch == ":":
-                self._advance()
-                if self._peek() == "=":
-                    self._advance()
-                    self._emit("ASSIGN", ":=", line, col)
-                else:
-                    self._error("Illegal character ':' (did you mean ':=' ?)", line, col)
-
-            # single-character symbols
-            elif ch in SINGLE_CHAR_TOKENS:
-                self._advance()
-                self._emit(SINGLE_CHAR_TOKENS[ch], ch, line, col)
-
-            # anything else
+            lexeme = self.src[self.pos:self.pos + length]
+            self._advance_n(length)
+            if fa.token == "WHITESPACE":
+                continue
+            if fa is PAREN_FA:
+                self.open_parens += 1 if lexeme == "(" else -1
+            tok = Token(fa.token_for(end), lexeme, line, col, fa.name, path)
+            if fa.token == "COMMENT":
+                self.comments.append(tok)
             else:
-                self._advance()
-                self._error(f"Illegal character {ch!r}", line, col)
+                self.tokens.append(tok)
 
         return self.tokens
 
-    def _scan_number(self, line: int, col: int):
+    def _no_match(self, line: int, col: int):
+        """No FA accepted anything at this position: report why."""
+        ch = self._peek()
         start = self.pos
-        while self._is_digit(self._peek()):
-            self._advance()
-
-        is_float = False
-        if self._peek() == ".":
-            if self._is_digit(self._peek(1)):
-                is_float = True
-                self._advance()  # '.'
-                while self._is_digit(self._peek()):
-                    self._advance()
-            else:
-                # "2." or "2.x" is not a valid number
-                self._advance()
-                self._error(f"Malformed number '{self.src[start:self.pos]}' (digit expected after '.')", line, col,
-                            self.pos - start)
-                return
-
-        # a number glued to a letter / underscore, e.g. 3abc or 2.0x
-        if self._is_letter(self._peek()) or self._peek() == "_":
-            while self._is_letter(self._peek()) or self._is_digit(self._peek()) or self._peek() == "_":
-                self._advance()
-            self._error(f"Malformed token '{self.src[start:self.pos]}' (identifiers cannot start with a digit)", line,
-                        col, self.pos - start)
+        if ch == "{":  # the '{ }' FA reached the end of input still in state 2
+            self._advance_n(len(self.src) - self.pos)
+            self._error("Unterminated comment: missing '}'", line, col, self.pos - start)
             return
+        self._advance()
+        if ch == "%":  # the '%%' FA went to error in state 2
+            msg = "Illegal character '%' (a comment must start with '%%')"
+        elif ch == "}":
+            msg = "Unexpected '}' with no matching '{'"
+        elif ch == ")":  # the parentheses FA has no state 2 to continue from
+            msg = "Unexpected ')' with no matching '('"
+        elif ch == ":":  # the ':=' FA went to error in state 2
+            msg = "Illegal character ':' (did you mean ':=' ?)"
+        else:
+            msg = f"Illegal character {ch!r}"
+        self._error(msg, line, col)
 
-        self._emit("FLOAT_NUM" if is_float else "INT_NUM", self.src[start:self.pos], line, col)
+    def _bad_number(self, fa: FA, length: int, line: int, col: int) -> bool:
+        """A number FA accepted, but what follows makes it malformed ('2.' or '3abc')."""
+        start = self.pos
+        nxt = self._peek(length)
+
+        if fa.token == "INT_NUM" and nxt == ".":
+            # the float FA stopped in state 3: a digit is expected after '.'
+            self._advance_n(length + 1)
+            self._error(f"Malformed number '{self.src[start:self.pos]}' (digit expected after '.')",
+                        line, col, self.pos - start)
+            return True
+
+        if is_letter(nxt) or nxt == "_":
+            # a number glued to a letter / underscore, e.g. 3abc or 2.0x
+            self._advance_n(length)
+            while is_letter(self._peek()) or is_digit(self._peek()) or self._peek() == "_":
+                self._advance()
+            self._error(f"Malformed token '{self.src[start:self.pos]}' (identifiers cannot start with a digit)",
+                        line, col, self.pos - start)
+            return True
+
+        return False
 
 
 def identifier_ids(tokens: list[Token]) -> dict[str, str]:
@@ -552,17 +661,6 @@ class SemanticResult:
 
 
 class SemanticAnalyzer:
-    """
-    Finds the input variables, decides the type of the program and converts int -> float.
-
-    provided : optional dict  id -> value text  (e.g. from --vars)
-    ask      : optional callable  id -> value text | None  (used for values not in `provided`)
-    names    : optional dict  id -> source name  (only used in messages)
-
-    The tree is copied, so the original Phase 2 tree is left untouched. Converted
-    leaves keep their original int text in `conv_from` so the tree can show the
-    inttofloat node.
-    """
 
     def __init__(self, root: Node, provided: dict[str, str] | None = None, ask=None,
                  names: dict[str, str] | None = None):
@@ -783,18 +881,7 @@ class TACGenerator:
 
 # --------------------------------------------------------------------------- #
 # Phase 5: optimizer
-#
-# Passes (repeated until nothing changes):
-#   propagate : constant / copy propagation, constant folding, algebraic
-#               simplification, strength reduction, and removal of inttofloat:
-#                 inttofloat(60)  -> 60.0   (folded at compile time)
-#                 inttofloat(id3) -> id3    (the conversion is implicit: LDF converts
-#                                            an int variable when it is loaded)
-#               so the optimized code never contains inttofloat
-#   cse       : common sub-expression elimination
-#   coalesce  : "t = a op b ; x = t"  ->  "x = a op b"
-#   dce       : dead temporaries / self copies removed
-# Variables (ids) are never deleted: their final values are the program's result.
+
 # --------------------------------------------------------------------------- #
 class Optimizer:
     def __init__(self, code: list[Instr], temps, is_float: bool):
@@ -968,21 +1055,7 @@ class Optimizer:
 
 # --------------------------------------------------------------------------- #
 # Phase 6: code generator
-#
-# Target: a small register machine with only these instructions.
-#   R1..Rn   hold temporaries (n = --regs, default 6); the two registers after
-#            them are scratch registers used to load variables
-#   #5.0     an immediate constant;   id1  a memory variable
-#   LD  R, id1|#c       load            STR id1, R|#c    store
-#   ADD/SUB/MUL/DIV  Rd, a, b
-# In a float program the instructions get an F suffix:
-#   LDF, STRF, ADDF, SUBF, MULF, DIVF        (HALT stays as it is)
-#
-# There is NO inttofloat and NO move instruction in the assembly:
-#   * an int literal is converted by the compiler            60  -> #60.0
-#   * an int variable is converted by LDF when it is loaded  LDF R1, id3
-#   * a register-to-register copy is   ADDF Rd, Rs, #0.0
-# A temporary that does not fit in a register is spilled to memory.
+
 # --------------------------------------------------------------------------- #
 @dataclass
 class Asm:
@@ -1233,6 +1306,26 @@ def print_symbol_table(tokens: list[Token]):
         print(f"  {id_:<6}{name}")
 
 
+def print_fas():
+    """Every finite automaton the scanner uses, one per token."""
+    phase_header("PHASE 1: FINITE AUTOMATA (one per token)")
+    print("start state 1, final state = the last number (shown in each FA's header), "
+          "~x = any character except x")
+    for fa in ALL_FAS:
+        print()
+        for line in fa.describe():
+            print(line)
+
+
+def print_fa_trace(tokens: list[Token]):
+    """For each token: which FA accepted it and the states it went through."""
+    print("\nFA trace (the FA that accepted each token and its path to the final state):")
+    print(f"  {'LEXEME':<14}{'ACCEPTED BY':<24}{'PATH'}")
+    for t in tokens:
+        path = t.path if len(t.path) <= 60 else t.path[:57] + "..."
+        print(f"  {t.lexeme:<14}{t.fa:<24}{path}")
+
+
 def print_syntax_tree(root: Node):
     print()
     print("=" * 56)
@@ -1393,6 +1486,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("source", nargs="*", help="source code of the program")
     ap.add_argument("-f", "--file", help="read the source code from a file")
     ap.add_argument("--show-comments", action="store_true", help="also list the comments found")
+    ap.add_argument("--show-fa", action="store_true",
+                    help="print every finite automaton and the path each token took through its FA")
     ap.add_argument("--vars", action="append", default=[], metavar="x=5,y=2.5",
                     help="values for the input variables (otherwise you are asked)")
     ap.add_argument("--regs", type=int, default=6, help="registers for temporaries (default 6)")
@@ -1423,6 +1518,10 @@ def main(argv: list[str]) -> int:
     print_tokens(tokens)
     print_stream(tokens)
     print_symbol_table(tokens)
+
+    if args.show_fa:
+        print_fa_trace(tokens)
+        print_fas()
 
     if args.show_comments:
         print("\nComments (ignored by the scanner):")

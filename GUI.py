@@ -1,43 +1,3 @@
-"""
-Tiny Compiler - Lexer + Hybrid  (PyQt5 GUI)
-Fundamentals of Programming Languages (CS314) - Future University in Egypt
-
-Run:      python GUI.py
-Needs:    PyQt5   (pip install PyQt5)   and, in the same folder:
-              Lexer.py    the arithmetic-only compiler, phases 1-6   (saved as Lexer.py or lexer.py)
-              Hybrid.py   the hybrid compiler, phases 1-4             (saved as Hybrid.py)
-          Without Hybrid.py the Lexer tab still works and the Hybrid tab explains what is missing.
-
-The window has two tabs with exactly the same layout:
-
-    Lexer   1 Lexical Analyzer   2 Syntax Tree   3 Semantic Analysis
-            4 Intermediate Code  5 Optimizer     6 Code Generator
-    Hybrid  1 Lexical Analyzer   2 Syntax Tree   3 Semantic Analysis
-            4 Direct Execution   (no intermediate code: the semantic tree is evaluated
-                                  statement by statement with the real values)
-
-Every tab has
-Left  : source code input, input values for the program's variables,
-        quick examples, token reference
-Right : Tokens, Stream, Symbols, Comments, Errors, Syntax Tree, Semantic, and then
-        Intermediate, Optimizer, Assembly and Run (Lexer)   or   Execution (Hybrid)
-        - click a row to highlight that text in the source
-        - lexical, syntax and semantic errors are underlined in red in the source
-        - the language is arithmetic only: assignments with + - * / and parentheses
-        - Lexer : from the syntax tree on, every variable is shown by its id (id1, id2, ...)
-          Hybrid: every variable is shown as V1, V2, ... and '=' / ':=' are shown as 'is'
-        - variables used before being assigned get an input box on the
-          left: their values decide int / float (one float -> everything is float,
-          and the semantic tree shows each conversion as an inttofloat node)
-        - Lexer : the Assembly tab has a register-count box (spills appear when it is small).
-          The assembly only uses LD/STR/ADD/SUB/MUL/DIV/HALT (F-suffix for floats):
-          there is no inttofloat or move instruction, LDF does the int -> float
-          conversion while loading an int variable
-        - Hybrid: the Execution tab lists the statements; click one to see its tree with the real
-          values, the operations done and the result. The symbol table under it shows the type,
-          the final value and the history of the values of every identifier
-"""
-
 from __future__ import annotations
 
 import contextlib
@@ -48,7 +8,7 @@ from dataclasses import dataclass
 
 from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
-    QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPalette, QPen,
+    QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPainterPath, QPalette, QPen,
     QTextCharFormat, QTextCursor
 )
 from PyQt5.QtWidgets import (
@@ -72,9 +32,9 @@ def _load_module(names, needs):
 
 
 # the Lexer compiler (phases 1-6) is required, the Hybrid compiler (phases 1-4) is optional
-_c = _load_module(("Lexer", "lexer"), ("SemanticAnalyzer", "display_tree", "TACGenerator"))
+_c = _load_module(("Lexer", "lexer"), ("SemanticAnalyzer", "display_tree", "TACGenerator", "ALL_FAS"))
 if _c is None:
-    raise ImportError("Put the new lexer.py (the arithmetic-only version with phases 1-6) "
+    raise ImportError("Put the new lexer.py (the finite-automata version with phases 1-6) "
                       "in the same folder as GUI.py")
 _h = _load_module(("Hybrid", "hybrid", "hybrid_compiler"), ("direct_execute", "v_ids", "to_hybrid"))
 
@@ -90,6 +50,9 @@ RunError, run_tac, run_asm = _c.RunError, _c.run_tac, _c.run_asm
 display_tree, is_number, fmt_value = _c.display_tree, _c.is_number, _c.fmt_value
 phase_header, print_semantic = _c.phase_header, _c.print_semantic
 print_code, print_asm = _c.print_code, _c.print_asm
+# phase 1 finite automata (one FA per token)
+ALL_FAS, FA_ERROR = _c.ALL_FAS, _c.ERROR
+print_fas, print_fa_trace = _c.print_fas, _c.print_fa_trace
 
 
 # ─────────────────────────────────────────────────────────────
@@ -665,6 +628,257 @@ class TreeDiagram(QWidget):
 
 
 # ─────────────────────────────────────────────────────────────
+# Finite automaton diagram  (drawn like the handwritten notes)
+# ─────────────────────────────────────────────────────────────
+
+def fa_by_name() -> dict:
+    """FA name (as stored in Token.fa) -> FA object."""
+    return {fa.name: fa for fa in ALL_FAS}
+
+
+def fa_walk(fa, lexeme: str, path: str = "") -> list[str]:
+    """States the FA goes through while reading a token: [1, 2, ..., final].
+    Taken from the token's recorded path ('1 -i-> 2 -f-> 3') when there is one: the scanner
+    resumes the parentheses FA in state 2 for a ')', so that path is just '2 -)-> 3'."""
+    if path:
+        return [part for part in path.split() if not part.startswith("-")]
+    states = [fa.start]
+    for ch in lexeme:
+        states.append(fa.step(states[-1], ch))
+    return states
+
+
+def fa_other_label(fa, state: str) -> str:
+    """Label of the 'everything else' arrow of a state (same text as the Transitions tab):
+    all, ~x, ~(x|y), or ~{(, )} when the labels contain brackets."""
+    return fa.other_label(state)
+
+
+class FADiagram(QWidget):
+    """Draws one FA: states 1, 2, 3 ... in a row (final state = double circle), the error state underneath looping on 'all'.
+
+    Arrows between neighbouring states carry the character they read. An arrow that jumps over
+    a state (1 --)--> 3 in the parentheses FA) is drawn as an arc above the row, so it never runs
+    through the state in between. Every 'anything else' arrow goes down to the error state,
+    labelled ~x (any character except x). The path a token took is green."""
+
+    R, GAP, PAD = 24, 130, 40
+    BG = QColor("#12121f")
+    EDGE = QColor("#8888ff")
+    PATH = QColor("#00ff88")
+    ERR = QColor("#ff6666")
+    TEXT = QColor("#e0e0f0")
+    FILL = QColor("#1a1a2e")
+    HINT = QColor("#888899")
+    ERR_W, ERR_H = 96, 40
+
+    def __init__(self):
+        super().__init__()
+        self.fa = None
+        self.walk: list[str] = []
+        self.message = "Pick a finite automaton (or a token) to draw it."
+        self.setMinimumSize(400, 330)
+
+    @staticmethod
+    def _font(size=14, bold=True) -> QFont:
+        font = QFont("Courier New")
+        font.setPixelSize(size)
+        font.setBold(bold)
+        return font
+
+    def set_fa(self, fa, walk=None, message: str = ""):
+        self.fa = fa
+        self.walk = list(walk or [])
+        if message:
+            self.message = message
+        if fa is not None:
+            states = fa.states()
+            self._states = states
+            self._pos = {}
+            y = self.PAD + 135
+            for k, st in enumerate(states):
+                self._pos[st] = QPointF(self.PAD + 70 + self.R + k * self.GAP, y)
+            first, last = self._pos[states[0]].x(), self._pos[states[-1]].x()
+            self._err = QPointF((first + last) / 2, y + 175)
+            width = int(last + self.R + 140)
+            self.setMinimumSize(max(400, width), int(self._err.y() + 110))
+        self.update()
+
+    # ── geometry helpers ─────────────────────────────────────
+    @staticmethod
+    def _unit(a: QPointF, b: QPointF) -> QPointF:
+        dx, dy = b.x() - a.x(), b.y() - a.y()
+        n = max((dx * dx + dy * dy) ** 0.5, 1e-6)
+        return QPointF(dx / n, dy / n)
+
+    def _err_edge(self, u: QPointF) -> QPointF:
+        """Point on the error ellipse boundary in direction -u from its centre."""
+        a, b = self.ERR_W / 2, self.ERR_H / 2
+        t = 1 / max(((u.x() / a) ** 2 + (u.y() / b) ** 2) ** 0.5, 1e-6)
+        return QPointF(self._err.x() - u.x() * t, self._err.y() - u.y() * t)
+
+    def _arrow_head(self, p: QPainter, tip: QPointF, u: QPointF, color: QColor):
+        size, wide = 11, 6
+        back = QPointF(tip.x() - u.x() * size, tip.y() - u.y() * size)
+        n = QPointF(-u.y(), u.x())
+        path = QPainterPath(tip)
+        path.lineTo(back.x() + n.x() * wide, back.y() + n.y() * wide)
+        path.lineTo(back.x() - n.x() * wide, back.y() - n.y() * wide)
+        path.closeSubpath()
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawPath(path)
+        p.setBrush(Qt.NoBrush)
+
+    def _label(self, p: QPainter, center: QPointF, text: str, color: QColor):
+        fm = QFontMetrics(p.font())
+        w, h = fm.width(text) + 10, fm.height() + 2
+        rect = QRectF(center.x() - w / 2, center.y() - h / 2, w, h)
+        p.setPen(Qt.NoPen)
+        p.setBrush(self.BG)
+        p.drawRect(rect)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(color)
+        p.drawText(rect, Qt.AlignCenter, text)
+
+    def _loop(self, p: QPainter, c: QPointF, text: str, color: QColor, below=False):
+        """Self-loop above (or below) a state."""
+        s = 1 if below else -1
+        r = self.R if not below else self.ERR_H / 2
+        start = QPointF(c.x() - 12, c.y() + s * (r - 3))
+        end = QPointF(c.x() + 12, c.y() + s * (r - 3))
+        path = QPainterPath(start)
+        path.cubicTo(c.x() - 45, c.y() + s * (r + 55), c.x() + 45, c.y() + s * (r + 55), end.x(), end.y())
+        p.setPen(QPen(color, 2))
+        p.drawPath(path)
+        self._arrow_head(p, end, self._unit(QPointF(c.x() + 30, c.y() + s * (r + 30)), end), color)
+        self._label(p, QPointF(c.x(), c.y() + s * (r + 52)), text, color)
+
+    def _arc(self, p: QPainter, c: QPointF, d: QPointF, text: str, color: QColor):
+        """Arrow from state c to a state further along the row, as an arc above the row."""
+        R = self.R
+        start = QPointF(c.x() + R * 0.5, c.y() - R * 0.87)
+        end = QPointF(d.x() - R * 0.5, d.y() - R * 0.87)
+        lift = c.y() - R - 85
+        c1 = QPointF(start.x() + 20, lift)
+        c2 = QPointF(end.x() - 20, lift)
+        path = QPainterPath(start)
+        path.cubicTo(c1, c2, end)
+        p.setPen(QPen(color, 2))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+        self._arrow_head(p, end, self._unit(c2, end), color)
+        p.setFont(self._font())
+        self._label(p, QPointF((start.x() + end.x()) / 2, 0.25 * start.y() + 0.75 * lift), text, color)
+
+    # ── drawing ──────────────────────────────────────────────
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
+        p.fillRect(self.rect(), self.BG)
+        p.setFont(self._font())
+
+        if self.fa is None:
+            p.setPen(self.HINT)
+            p.drawText(self.rect().adjusted(20, 20, -20, -20), Qt.AlignCenter | Qt.TextWordWrap, self.message)
+            return
+
+        fa, pos, R = self.fa, self._pos, self.R
+        used = set(zip(self.walk, self.walk[1:]))          # (from, to) arrows on the token's path
+        visited = set(self.walk)
+
+        # title
+        p.setPen(self.TEXT)
+        p.setFont(self._font(15))
+        p.drawText(QPointF(self.PAD, self.PAD), f"FA for {fa.name}   →   token {fa.token}")
+        p.setFont(self._font(13, False))
+        p.setPen(self.HINT)
+        p.drawText(QPointF(self.PAD, self.PAD + 22), "all = any character,  ~x = any character except x")
+        p.setFont(self._font())
+
+        # start arrow into state 1
+        s1 = pos[fa.start]
+        col = self.PATH if self.walk else self.EDGE
+        p.setPen(QPen(col, 2))
+        p.drawLine(QPointF(s1.x() - R - 45, s1.y()), QPointF(s1.x() - R, s1.y()))
+        self._arrow_head(p, QPointF(s1.x() - R, s1.y()), QPointF(1, 0), col)
+
+        for st in self._states:
+            c = pos[st]
+            loops = []
+            for label, _, nxt in fa.trans.get(st, []):
+                color = self.PATH if (st, nxt) in used else self.EDGE
+                if nxt == st:
+                    loops.append((label, color))
+                elif nxt == FA_ERROR:
+                    self._to_error(p, c, label, self.ERR)
+                elif nxt in pos:
+                    d = pos[nxt]
+                    if abs(self._states.index(nxt) - self._states.index(st)) > 1:
+                        self._arc(p, c, d, label, color)    # jumps over a state: arc above the row
+                        continue
+                    u = self._unit(c, d)
+                    a = QPointF(c.x() + u.x() * R, c.y() + u.y() * R)
+                    b = QPointF(d.x() - u.x() * R, d.y() - u.y() * R)
+                    p.setPen(QPen(color, 2))
+                    p.drawLine(a, b)
+                    self._arrow_head(p, b, u, color)
+                    self._label(p, QPointF((a.x() + b.x()) / 2, (a.y() + b.y()) / 2 - 14), label, color)
+            other = fa.other.get(st, FA_ERROR)
+            if other == st:
+                loops.append((fa_other_label(fa, st), self.PATH if (st, st) in used else self.EDGE))
+            elif other == FA_ERROR:
+                self._to_error(p, c, fa_other_label(fa, st), self.ERR)
+            if loops:
+                color = self.PATH if any(cl == self.PATH for _, cl in loops) else self.EDGE
+                self._loop(p, c, ", ".join(l for l, _ in loops), color)
+
+        # states (drawn last so arrows end on their border)
+        for st in self._states:
+            c = pos[st]
+            color = self.PATH if st in visited else self.EDGE
+            p.setPen(QPen(color, 2))
+            p.setBrush(self.FILL)
+            p.drawEllipse(c, R, R)
+            if st in fa.finals:
+                p.drawEllipse(c, R - 5, R - 5)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(color if st in visited else self.TEXT)
+            p.drawText(QRectF(c.x() - R, c.y() - R, 2 * R, 2 * R), Qt.AlignCenter, st)
+
+        # error state with its loop on 'all'
+        e = self._err
+        rect = QRectF(e.x() - self.ERR_W / 2, e.y() - self.ERR_H / 2, self.ERR_W, self.ERR_H)
+        self._loop(p, e, "all", self.ERR, below=True)
+        p.setPen(QPen(self.ERR, 2))
+        p.setBrush(self.FILL)
+        p.drawEllipse(rect)
+        p.setBrush(Qt.NoBrush)
+        p.drawText(rect, Qt.AlignCenter, "error")
+
+    def _to_error(self, p: QPainter, c: QPointF, text: str, color: QColor):
+        u = self._unit(c, self._err)
+        a = QPointF(c.x() + u.x() * self.R, c.y() + u.y() * self.R)
+        b = self._err_edge(u)
+        pen = QPen(color, 1.6, Qt.DashLine)
+        p.setPen(pen)
+        p.drawLine(a, b)
+        self._arrow_head(p, b, u, color)
+        # label a third of the way down, pushed outward so neighbouring labels do not overlap
+        t = 0.33
+        p.setFont(self._font(13))
+        at = QPointF(a.x() + (b.x() - a.x()) * t, a.y() + (b.y() - a.y()) * t)
+        half = QFontMetrics(p.font()).width(text) / 2 + 8
+        if u.x() > 0.05:        # line goes down-right: label on its left
+            at = QPointF(at.x() - half, at.y())
+        elif u.x() < -0.05:     # line goes down-left: label on its right
+            at = QPointF(at.x() + half, at.y())
+        self._label(p, at, text, color)
+        p.setFont(self._font())
+
+
+# ─────────────────────────────────────────────────────────────
 # Results Panel
 # ─────────────────────────────────────────────────────────────
 
@@ -708,12 +922,18 @@ class ResultsPanel(QWidget):
         tree_tabs.addTab(tree_scroll, "Diagram")
         tree_tabs.addTab(self.tree_text, "Text")
 
-        self.tabs.addTab(titled("Token List", self.tok_table), "⬡  Tokens")
-        self.tabs.addTab(titled("Token Stream", self.stream_output), "≡  Stream")
-        self.tabs.addTab(titled("Symbol Table", self.sym_table), "𝑆  Symbols")
-        self.tabs.addTab(titled("Comments (ignored by the scanner)", self.com_table), "//  Comments")
-        self.tabs.addTab(titled("Errors (lexical, syntax and semantic)", self.err_table), "⚠  Errors")
-        self.tabs.addTab(titled("Syntax Tree", tree_tabs), "🌳  Syntax Tree")
+        self.p_tokens = titled("Token List", self.tok_table)
+        self.p_stream = titled("Token Stream", self.stream_output)
+        self.p_symbols = titled("Symbol Table", self.sym_table)
+        self.p_comments = titled("Comments (ignored by the scanner)", self.com_table)
+        self.p_errors = titled("Errors (lexical, syntax and semantic)", self.err_table)
+        self.p_tree = titled("Syntax Tree", tree_tabs)
+        self.tabs.addTab(self.p_tokens, "⬡  Tokens")
+        self.tabs.addTab(self.p_stream, "≡  Stream")
+        self.tabs.addTab(self.p_symbols, "𝑆  Symbols")
+        self.tabs.addTab(self.p_comments, "//  Comments")
+        self.tabs.addTab(self.p_errors, "⚠  Errors")
+        self.tabs.addTab(self.p_tree, "🌳  Syntax Tree")
 
         # phase 3: semantic analysis (summary, typed symbol table, typed tree)
         self.sem_summary = make_text()
@@ -736,7 +956,8 @@ class ResultsPanel(QWidget):
         sem_tabs.addTab(self.sem_summary, "Summary")
         sem_tabs.addTab(self.sem_table, "Variables")
         sem_tabs.addTab(typed_page, "Semantic tree")
-        self.tabs.addTab(titled("Semantic Analysis", sem_tabs), "⚙  Semantic")
+        self.p_sem = titled("Semantic Analysis", sem_tabs)
+        self.tabs.addTab(self.p_sem, "⚙  Semantic")
 
         self._add_phase_tabs()          # the last phase(s): different in each tab
 
@@ -744,6 +965,10 @@ class ResultsPanel(QWidget):
 
         for table in (self.tok_table, self.sym_table, self.com_table, self.err_table):
             table.itemSelectionChanged.connect(lambda t=table: self._row_selected(t))
+
+    def set_tab(self, page, text: str):
+        """Change the text of the tab that holds `page` (tabs are found by page, not by position)."""
+        self.tabs.setTabText(self.tabs.indexOf(page), text)
 
     # ── what differs between the compilers (see LexerResultsPanel / HybridResultsPanel) ──
     def _add_phase_tabs(self):                      # tabs of the last phase(s)
@@ -844,11 +1069,11 @@ class ResultsPanel(QWidget):
             self.tree_diagram.set_tree(None, msg)
             self.tree_text.setPlainText(msg)
 
-        self.tabs.setTabText(0, f"⬡  Tokens ({len(tokens)})")
-        self.tabs.setTabText(2, f"𝑆  Symbols ({len(symbols)})")
-        self.tabs.setTabText(3, f"//  Comments ({len(lexer.comments)})")
+        self.set_tab(self.p_tokens, f"⬡  Tokens ({len(tokens)})")
+        self.set_tab(self.p_symbols, f"𝑆  Symbols ({len(symbols)})")
+        self.set_tab(self.p_comments, f"//  Comments ({len(lexer.comments)})")
         n_errors = len(lexer.errors) + (parse_error is not None) + len(sem_errors)
-        self.tabs.setTabText(4, f"⚠  Errors ({n_errors})")
+        self.set_tab(self.p_errors, f"⚠  Errors ({n_errors})")
 
         self.show_semantic(tokens, root, sem, sem_errors, missing, invalid)
         self.show_extra(pipe, sem)
@@ -862,7 +1087,7 @@ class ResultsPanel(QWidget):
             msg = "No semantic analysis yet: the program needs a valid syntax tree first."
             self.sem_summary.setPlainText(msg)
             self.sem_diagram.set_tree(None, msg)
-            self.tabs.setTabText(6, "⚙  Semantic")
+            self.set_tab(self.p_sem, "⚙  Semantic")
             return
 
         lines = []
@@ -904,10 +1129,10 @@ class ResultsPanel(QWidget):
                          sem.final_inputs.get(ident, "-"), t),
                         colors={0: COLOR_IDENT, 1: COLOR_IDENT, 5: type_color_})
             self.sem_diagram.set_tree(self.sem_tree(sem.root))
-            self.tabs.setTabText(6, f"⚙  Semantic ({sem.prog_type})")
+            self.set_tab(self.p_sem, f"⚙  Semantic ({sem.prog_type})")
         else:
             self.sem_diagram.set_tree(None, "No semantic tree: see the Summary tab.")
-            self.tabs.setTabText(6, "⚙  Semantic")
+            self.set_tab(self.p_sem, "⚙  Semantic")
         self.sem_summary.setPlainText("\n".join(lines))
 
 
@@ -919,8 +1144,8 @@ class LexerResultsPanel(ResultsPanel):
     def _add_phase_tabs(self):
         # phase 4: three-address code
         self.tac_text = make_text()
-        self.tabs.addTab(titled("Intermediate Code (three-address code)", self.tac_text),
-                         "⇄  Intermediate")
+        self.p_tac = titled("Intermediate Code (three-address code)", self.tac_text)
+        self.tabs.addTab(self.p_tac, "⇄  Intermediate")
 
         # phase 5: optimizer (before / after + what was done)
         self.opt_before = make_text()
@@ -940,7 +1165,8 @@ class LexerResultsPanel(ResultsPanel):
         op.setContentsMargins(0, 0, 0, 0)
         op.addWidget(self.opt_summary)
         op.addWidget(opt_split, 1)
-        self.tabs.addTab(titled("Code Optimizer", opt_page), "⚡  Optimizer")
+        self.p_opt = titled("Code Optimizer", opt_page)
+        self.tabs.addTab(self.p_opt, "⚡  Optimizer")
 
         # phase 6: assembly
         self.asm_text = make_text()
@@ -966,7 +1192,8 @@ class LexerResultsPanel(ResultsPanel):
         ap.addWidget(self.asm_text, 1)
         ap.addWidget(self.asm_note)
         ap.addWidget(self.asm_isa)
-        self.tabs.addTab(titled("Code Generator (assembly)", asm_page), "▤  Assembly")
+        self.p_asm = titled("Code Generator (assembly)", asm_page)
+        self.tabs.addTab(self.p_asm, "▤  Assembly")
 
         # execution check
         self.run_status = QLabel("")
@@ -977,7 +1204,107 @@ class LexerResultsPanel(ResultsPanel):
         rp.setContentsMargins(0, 0, 0, 0)
         rp.addWidget(self.run_status)
         rp.addWidget(self.run_text, 1)
-        self.tabs.addTab(titled("Execution check (with the input values)", run_page), "▶  Run")
+        self.p_run = titled("Execution check (with the input values)", run_page)
+        self.tabs.addTab(self.p_run, "▶  Run")
+
+        # phase 1: finite automata, placed right after the Tokens tab
+        self._add_fa_tab()
+
+
+    # ── phase 1: finite automata ─────────────────────────────
+    def _add_fa_tab(self):
+        self._fa_index = fa_by_name()
+        self._fa_tokens = []                        # tokens in the order of the trace table
+
+        self.fa_trace = make_table(["#", "Lexeme", "Accepted by FA", "Path through the FA"],
+                                   [50, 140, 210])
+        self.fa_list = make_table(["Finite automaton", "Token"], [190])
+        for fa in ALL_FAS:
+            color = type_color(fa.token) if fa.token not in ("COMMENT", "WHITESPACE") else "#888899"
+            add_row(self.fa_list, (fa.name, fa.token), colors={1: color})
+
+        self.fa_title = QLabel("Click a token to see the FA that accepted it, "
+                               "or pick any FA from the list.")
+        self.fa_title.setObjectName("section")
+        self.fa_title.setWordWrap(True)
+        self.fa_diagram = FADiagram()
+        fa_scroll = QScrollArea()
+        fa_scroll.setWidgetResizable(True)
+        fa_scroll.setWidget(self.fa_diagram)
+        self.fa_text = make_text()
+
+        view_tabs = QTabWidget()
+        view_tabs.addTab(fa_scroll, "Diagram")
+        view_tabs.addTab(self.fa_text, "Transitions")
+        view_page = QWidget()
+        vp = QVBoxLayout(view_page)
+        vp.setContentsMargins(0, 0, 0, 0)
+        vp.addWidget(self.fa_title)
+        vp.addWidget(view_tabs, 1)
+
+        bottom = QSplitter(Qt.Horizontal)
+        bottom.addWidget(titled("All automata (one per token)", self.fa_list))
+        bottom.addWidget(view_page)
+        bottom.setSizes([300, 700])
+
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(titled("Tokens and the FA that accepted each one", self.fa_trace))
+        split.addWidget(bottom)
+        split.setSizes([220, 480])
+
+        self.p_fa = titled("Finite Automata (start state 1, final state = double circle, error loops on all)", split)
+        self.tabs.insertTab(self.tabs.indexOf(self.p_tokens) + 1, self.p_fa, "⟳  Automata")
+
+        self.fa_trace.itemSelectionChanged.connect(lambda: self._row_selected(self.fa_trace))
+        self.fa_trace.itemSelectionChanged.connect(self._fa_token_selected)
+        self.fa_list.itemSelectionChanged.connect(self._fa_list_selected)
+        self._draw_fa(ALL_FAS[0])
+
+    def _draw_fa(self, fa, token=None):
+        if token is None:
+            self.fa_diagram.set_fa(fa)
+            self.fa_title.setText(f"FA for {fa.name}  →  token {fa.token}")
+        else:
+            walk = fa_walk(fa, token.lexeme, token.path)
+            self.fa_diagram.set_fa(fa, walk)
+            self.fa_title.setText(f"'{token.lexeme}'  (line {token.line}, col {token.col})  accepted by the "
+                                  f"FA for {fa.name}:   {token.path}")
+        self.fa_text.setPlainText("\n".join(fa.describe()))
+
+    def _fa_token_selected(self):
+        rows = self.fa_trace.selectionModel().selectedRows()
+        if not rows or rows[0].row() >= len(self._fa_tokens):
+            return
+        tok = self._fa_tokens[rows[0].row()]
+        fa = self._fa_index.get(getattr(tok, "fa", ""))
+        if fa is None:
+            return
+        self.fa_list.blockSignals(True)
+        self.fa_list.selectRow(ALL_FAS.index(fa))
+        self.fa_list.blockSignals(False)
+        self._draw_fa(fa, tok)
+
+    def _fa_list_selected(self):
+        rows = self.fa_list.selectionModel().selectedRows()
+        if rows:
+            self._draw_fa(ALL_FAS[rows[0].row()])
+
+    def show_fa(self, tokens):
+        rows = self.fa_trace.selectionModel().selectedRows()
+        previous = rows[0].row() if rows else -1    # keep the selected token while the user types
+        self.fa_trace.blockSignals(True)
+        self.fa_trace.setRowCount(0)
+        self._fa_tokens = list(tokens)
+        for i, t in enumerate(tokens, 1):
+            add_row(self.fa_trace, (i, t.lexeme, getattr(t, "fa", ""), getattr(t, "path", "")),
+                    span=(t.line, t.col, len(t.lexeme)),
+                    colors={1: type_color(t.type), 2: type_color(t.type), 3: "#00ff88"})
+        if 0 <= previous < len(tokens):
+            self.fa_trace.selectRow(previous)
+        self.fa_trace.blockSignals(False)
+        if 0 <= previous < len(tokens):
+            self._fa_token_selected()
+        self.set_tab(self.p_fa, f"⟳  Automata ({len(tokens)})")
 
     # ── what differs from the Hybrid panel ───────────────────
     def ids_of(self, tokens):
@@ -1005,6 +1332,7 @@ class LexerResultsPanel(ResultsPanel):
         return self.regs_spin.value()
 
     def show_extra(self, extra, sem):
+        self.show_fa(self._tokens)
         self.show_codegen(extra, sem)
 
     # ── phases 4-6 and the execution check ───────────────────
@@ -1022,10 +1350,10 @@ class LexerResultsPanel(ResultsPanel):
             self.asm_note.setText("")
             self.asm_isa.setText("")
             self.run_status.setText("")
-            self.tabs.setTabText(7, "⇄  Intermediate")
-            self.tabs.setTabText(8, "⚡  Optimizer")
-            self.tabs.setTabText(9, "▤  Assembly")
-            self.tabs.setTabText(10, "▶  Run")
+            self.set_tab(self.p_tac, "⇄  Intermediate")
+            self.set_tab(self.p_opt, "⚡  Optimizer")
+            self.set_tab(self.p_asm, "▤  Assembly")
+            self.set_tab(self.p_run, "▶  Run")
             return
 
         is_float = sem.prog_type == "float"
@@ -1056,18 +1384,12 @@ class LexerResultsPanel(ResultsPanel):
         self.run_status.setStyleSheet(f"color: {'#00ff88' if ok else '#ff6666'};")
         self.run_text.setPlainText("\n".join(lines))
 
-        self.tabs.setTabText(7, f"⇄  Intermediate ({n_tac})")
-        self.tabs.setTabText(8, f"⚡  Optimizer ({n_tac}→{n_opt})")
-        self.tabs.setTabText(9, f"▤  Assembly ({len(pipe.asm)})")
-        self.tabs.setTabText(10, "▶  Run")
+        self.set_tab(self.p_tac, f"⇄  Intermediate ({n_tac})")
+        self.set_tab(self.p_opt, f"⚡  Optimizer ({n_tac}→{n_opt})")
+        self.set_tab(self.p_asm, f"▤  Assembly ({len(pipe.asm)})")
+        self.set_tab(self.p_run, "▶  Run")
 
 class HybridResultsPanel(ResultsPanel):
-    """Results of the Hybrid tab: phases 1-3 plus phase 4, direct execution.
-
-    There is no intermediate code: the semantic tree is evaluated statement by statement with the
-    real values. The Execution tab lists the statements; the one selected shows its tree with the
-    real values, the operations performed and the result. The symbol table under it keeps the type,
-    the value and the history of every identifier."""
 
     LEGEND_ID = "V3"
 
@@ -1129,7 +1451,8 @@ class HybridResultsPanel(ResultsPanel):
         rp.setContentsMargins(0, 0, 0, 0)
         rp.addWidget(self.run_status)
         rp.addWidget(body, 1)
-        self.tabs.addTab(titled("Direct Execution (no intermediate code)", run_page), "▶  Execution")
+        self.p_exec = titled("Direct Execution (no intermediate code)", run_page)
+        self.tabs.addTab(self.p_exec, "▶  Execution")
 
         for table in (self.steps_table, self.val_table):
             table.itemSelectionChanged.connect(lambda t=table: self._row_selected(t))
@@ -1170,7 +1493,7 @@ class HybridResultsPanel(ResultsPanel):
             self.step_tree.set_tree(None, msg)
             self.step_title.setText("")
             self.run_status.setText("")
-            self.tabs.setTabText(7, "▶  Execution")
+            self.set_tab(self.p_exec, "▶  Execution")
             return
 
         # statements
@@ -1218,7 +1541,7 @@ class HybridResultsPanel(ResultsPanel):
         else:
             self.run_status.setText(f"✓  Executed {len(ex.steps)} statement(s)")
             self.run_status.setStyleSheet("color: #00ff88;")
-        self.tabs.setTabText(7, f"▶  Execution ({len(ex.steps)})")
+        self.set_tab(self.p_exec, f"▶  Execution ({len(ex.steps)})")
 
 
 class CompilerPage(QWidget):
@@ -1549,17 +1872,17 @@ class CompilerPage(QWidget):
             self.status.showMessage(
                 f"✗  {n_err} lexical error(s)  |  {n_tok} tokens — see the Errors tab")
             if auto_tab:
-                self.results.tabs.setCurrentIndex(4)
+                self.results.tabs.setCurrentWidget(self.results.p_errors)
         elif parse_error is not None:
             self.status.showMessage(
                 f"✗  Syntax error at {parse_error.line}:{parse_error.col} — {parse_error.message}")
             if auto_tab:
-                self.results.tabs.setCurrentIndex(4)
+                self.results.tabs.setCurrentWidget(self.results.p_errors)
         elif sem_errors:
             e = sem_errors[0]
             self.status.showMessage(f"✗  Semantic error at {e.line}:{e.col} — {e.message}")
             if auto_tab:
-                self.results.tabs.setCurrentIndex(4)
+                self.results.tabs.setCurrentWidget(self.results.p_errors)
         elif n_tok == 0:
             self.status.showMessage("Ready — enter source code to begin.")
         elif pipe is None:
@@ -1567,12 +1890,12 @@ class CompilerPage(QWidget):
             self.status.showMessage(
                 f"✓  Syntax tree built  |  enter a valid value for {waiting} "
                 f"(Input values box, left) to continue with phases {self.LATER_PHASES}")
-            if auto_tab and self.results.tabs.currentIndex() == 4:
-                self.results.tabs.setCurrentIndex(5)
+            if auto_tab and self.results.tabs.currentWidget() is self.results.p_errors:
+                self.results.tabs.setCurrentWidget(self.results.p_tree)
         else:
             self.status.showMessage(self.done_message(n_tok, n_sym, sem, pipe))
-            if auto_tab and self.results.tabs.currentIndex() == 4:
-                self.results.tabs.setCurrentIndex(5)
+            if auto_tab and self.results.tabs.currentWidget() is self.results.p_errors:
+                self.results.tabs.setCurrentWidget(self.results.p_tree)
 
     # ── highlighting in the source ───────────────────────────
     def _offset(self, line: int, col: int) -> int:
@@ -1638,8 +1961,7 @@ class LexerPage(CompilerPage):
 
     mod = _c
     EXAMPLES = LEXER_EXAMPLES
-    SUBTITLE = ("بلد ديمقراطى ,Phase 1  ·  Lexical Analyzer      Phase 2  ·  Syntax Tree      "
-                "Phase 3  ·  Semantic      Phase 4-6  ·  Intermediate Code, Optimizer, Code Generator")
+    SUBTITLE = ("بلد ديمقراطى")
     SAVE_NAME = "compiler_output.txt"
     LATER_PHASES = "3-6"
 
@@ -1669,6 +1991,7 @@ class LexerPage(CompilerPage):
             print_tokens(lexer.tokens)
             print_stream(lexer.tokens)
             print_symbol_table(lexer.tokens)
+            print_fa_trace(lexer.tokens)
             if lexer.errors:
                 print(f"\n{len(lexer.errors)} lexical error(s):")
                 for e in lexer.errors:
@@ -1707,6 +2030,7 @@ class LexerPage(CompilerPage):
                 print_asm(pipe.asm, pipe.regs, sem.prog_type == "float", pipe.spilled)
                 phase_header("EXECUTION CHECK (with the input values)")
                 print("\n".join(run_report(sem, pipe.runs)[1]))
+            print_fas()
         return buf.getvalue()
 
 
@@ -1715,8 +2039,7 @@ class HybridPage(CompilerPage):
 
     mod = _h
     EXAMPLES = HYBRID_EXAMPLES
-    SUBTITLE = ("بلد ديمقراطى ,Phase 1  ·  Lexical Analyzer      Phase 2  ·  Syntax Tree      "
-                "Phase 3  ·  Semantic      Phase 4  ·  Direct Execution (no intermediate code)")
+    SUBTITLE = ("بلد ديمقراطى")
     SAVE_NAME = "hybrid_output.txt"
     LATER_PHASES = "3-4"
 

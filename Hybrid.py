@@ -1,45 +1,3 @@
-"""
-Hybrid Compiler (arithmetic only) - standalone
-Fundamentals of Programming Languages (CS314) - Future University in Egypt
-
-    Phase 1: Lexical Analyzer   identifiers are named V1, V2, ... (capital V); '=' and ':=' are shown as 'is'
-    Phase 2: Syntax Tree
-    Phase 3: Semantic Analysis  (asks the user for values, int -> float shown with inttofloat nodes)
-    Phase 4: Direct Execution   no intermediate code: the semantic tree is evaluated straight away with the
-                                real values, statement by statement (V1 / 20 ...), and a symbol table keeps
-                                track of every identifier and the values it had
-
-Usage:
-    python hybrid_compiler.py "y=x*2.0+z*3.0*r"            # source passed as an argument
-    python hybrid_compiler.py -f program.txt               # source read from a file
-    python hybrid_compiler.py                              # prompts for the source code
-    python hybrid_compiler.py --vars x=2,z=3,r=1 "..."     # give the input values on the command line
-    python hybrid_compiler.py --show-comments ...          # also list the comments found
-
-Token classes:
-    Reserved words : if then else end repeat until read write   (recognized by the scanner only)
-    Special symbols: + - * / =  <  (  )  ;  :=  { }
-    Numbers        : unsigned integers (INT_NUM) and unsigned floats (FLOAT_NUM)
-    Identifiers    : letter followed by letters, digits or _   (shown as V1, V2, ... in order of first appearance)
-    Comments       : %% ... (to end of line)   and   { ... }
-
-Grammar used by the parser (arithmetic only):
-    program     -> assign-stmt { ; assign-stmt }
-    assign-stmt -> identifier ( := | = ) exp
-    exp         -> term { ( + | - ) term }
-    term        -> factor { ( * | / ) factor }
-    factor      -> ( exp ) | number | identifier
-
-Semantic rules (Phase 3):
-    * every variable used before it has been assigned is an INPUT variable: its value is asked from
-      the user, and its type (int / float) comes from the value that was typed;
-    * if ONE float exists anywhere the whole program becomes float: every int literal and int input
-      value is converted (drawn as float -> inttofloat -> int);
-    * in an all-int program `/` is integer division (truncates toward zero).
-
-From Phase 2 on, every variable is referred to by its identifier V1, V2, ... never by its name.
-"""
-
 import argparse
 import copy
 import re
@@ -231,16 +189,7 @@ class Lexer:
 # --------------------------------------------------------------------------- #
 @dataclass
 class Node:
-    """A syntax-tree node: operator / operand text plus its children.
 
-    Variables are stored under their lexical id (id1, id2, ...).
-
-    line / col : where the node starts in the source (used by error messages)
-    is_input   : (semantic analyzer) this variable is used before being assigned
-    conv       : (semantic analyzer) this int leaf (literal or input variable) is converted
-                 to float: the tree shows it as float -> inttofloat -> int and the
-                 intermediate code gets a  tempN = inttofloat(leaf)  instruction
-    """
     label: str
     children: list["Node"] = field(default_factory=list)
     line: int = 0
@@ -258,16 +207,7 @@ class ParseError(Exception):
 
 
 class Parser:
-    """
-    Builds the syntax tree from the token list produced by the Lexer.
 
-    Tree shape:
-      assignment   -> ':=' (or '=') node with children  [identifier, expression]
-      operators    -> operator node with children       [left, right]
-      several statements in a row are joined under a ';' node
-      parentheses only control grouping, so they do not appear in the tree
-      identifiers appear as their lexical id (id1, id2, ...)
-    """
 
     def __init__(self, tokens: list[Token], eof_pos: tuple[int, int], ids: dict[str, str]):
         self.tokens = tokens
@@ -532,17 +472,6 @@ class SemanticResult:
 
 
 class SemanticAnalyzer:
-    """
-    Finds the input variables, decides the type of the program and converts int -> float.
-
-    provided : optional dict  id -> value text  (e.g. from --vars)
-    ask      : optional callable  id -> value text | None  (used for values not in `provided`)
-    names    : optional dict  id -> source name  (only used in messages)
-
-    The tree is copied, so the original Phase 2 tree is left untouched. Converted
-    leaves keep their original int text in `conv_from` so the tree can show the
-    inttofloat node.
-    """
 
     def __init__(self, root: Node, provided: dict[str, str] | None = None, ask=None,
                  names: dict[str, str] | None = None):
